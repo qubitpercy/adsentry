@@ -40,15 +40,44 @@ cd adsentry
 - 数据都在 `adsentry/data/`：`rules/` 规则、`adsentry.db` 日志与候选、`model.json` AI 模型。
   可用环境变量 `ADSENTRY_HOME` 指到别的目录；删掉 `adsentry.db` 即重置日志。
 
+## 1.5 过滤开关 & 统计口径（拦截数为什么不涨）
+
+**开关（开启 / 关闭过滤，立即生效，不用重启）**
+
+- 控制台右上角「过滤开启 / 过滤关闭」开关：POST `/api/filter` `{"enabled": true|false}`，写进 `adsentry.db` 的 `settings` 表。
+- 命令行等价：`./adsentry.sh filter off` 关闭、`./adsentry.sh filter on` 开启、`./adsentry.sh filter` 看状态（`./adsentry.sh stats` 第一行也会显示）。
+- DNS 服务**每条查询**都会读这个开关：关闭后不再匹配规则，所有域名原样转发上游（正常上网不受影响）；
+  日志照样记录，来源列标记「过滤关闭」，**今日拦截数不会再增长**，拦截率随之下降；重新打开后下一条查询立刻恢复拦截。
+
+**统计口径（都来自 `query_log`，DNS 服务每条查询写一行）**
+
+| 指标 | 怎么算 |
+|---|---|
+| 今日查询 / 今日拦截 / 今日拦截率 | 本地时间今天 0 点起的 `query_log` 总行数 / `action='blocked'` 行数 / 两者比值 |
+| 累计查询 / 累计拦截 | 全部历史行 |
+| 24 小时柱状图 | 今天每个小时桶（`(ts - 今天0点) / 3600`）的 total 与 blocked |
+| 今日拦截 Top | 今天 `action='blocked'` 按域名计数 Top5 |
+
+**「拦截数一直不涨」先查这两件事**
+
+1. **系统流量有没有真的走 AdSentry**：默认 `serve` 只监听 `127.0.0.1:5300`，而 macOS 系统 DNS 只能用 **53** 端口
+   （`networksetup` 不能写端口）。要让 Safari/微信等系统 App 走过滤，必须：
+   `sudo /usr/bin/python3 -m adsentry serve --port 53` + `sudo scripts/set_dns.sh`，然后退出重开微信/浏览器；
+   用 `scutil --dns | grep nameserver` 确认网卡 DNS 已是 `127.0.0.1`。
+2. **开关是不是被关了**：看控制台右上角或 `./adsentry.sh stats` 第一行。
+
+自检统计链路是否正常：`./adsentry.sh query wxa.wxs.qq.com` → 应显示「已拦截」且控制台「今日拦截」+1
+（实测：发 1 条被拦 + 1 条放行后，`/api/summary` 立即变为 `today_total: 2, today_blocked: 1`，小时桶落在当前小时）。
+
 ## 2. 它做了什么
 
 | 模块 | 说明 |
 |---|---|
-| DNS 代理（`dnsserver.py`） | UDP 监听，解析问题区 → 规则匹配 → 命中则返回 `0.0.0.0`(A)/`::`(AAAA)，否则原样转发上游并回传；上游全超时返回 SERVFAIL |
+| DNS 代理（`dnsserver.py`） | UDP 监听，解析问题区 → 检查过滤总开关 → 规则匹配 → 命中则返回 `0.0.0.0`(A)/`::`(AAAA)，否则原样转发上游并回传；上游全超时返回 SERVFAIL；开关关闭时跳过规则全部转发（日志 source 记「过滤关闭」） |
 | 规则引擎（`rules.py`） | 支持 `\|\|domain^`、`@@\|\|domain^` 例外、裸域名、`*.` 通配、hosts 格式；allow 优先于 block；后缀匹配（拦 `a.com` 同时拦 `x.a.com`） |
-| 请求日志（`storage.py`） | SQLite `query_log`：时间、域名、类型、动作、命中规则、规则来源、耗时；批量异步写入 |
+| 请求日志（`storage.py`） | SQLite `query_log`：时间、域名、类型、动作、命中规则、规则来源、耗时；批量异步写入；`settings` 表存过滤开关 |
 | AI 漏网分析（`ai/`） | 对「被放行」的日志域名打分（字符 n-gram + 广告关键词 + 结构统计 → 逻辑回归），≥ 阈值即成为候选，并附中文理由 |
-| 本地控制台（`webui.py` + `web/index.html`） | 今日拦截/拦截率/累计/规则数/AI 待复核卡片、24 小时柱状图、可筛选日志、候选卡片（加入拦截 / 忽略 / 立即扫描） |
+| 本地控制台（`webui.py` + `web/index.html`） | 右上角「过滤开启 / 过滤关闭」开关、今日拦截/拦截率/累计/规则数/AI 待复核卡片、24 小时柱状图、可筛选日志、候选卡片（加入拦截 / 忽略 / 立即扫描） |
 | 可选 LLM 复诊（`ai/llm.py`） | `analyze --llm` 时把候选发给任意 OpenAI 兼容接口（如本地 Ollama）做二次判断；默认关闭，纯本机分析不出机器 |
 
 内置规则是原型级的小型精选列表（179 条，含 Google/程序化广告/移动 SDK/追踪分析/国内联盟等）。
@@ -135,7 +164,8 @@ sudo scripts/unset_dns.sh
 ./adsentry.sh ui [--port 8787]               # 只开控制台（不启 DNS）
 ./adsentry.sh query <域名> [--qtype A|AAAA|HTTPS] [--port 5300]
 ./adsentry.sh log [-n 30] [--action blocked|allowed|error] [--grep 关键字]
-./adsentry.sh stats                          # 汇总：今日/累计、拦截率、规则数、候选数、Top 拦截
+./adsentry.sh stats                          # 汇总：过滤开关、今日/累计、拦截率、规则数、候选数、Top 拦截
+./adsentry.sh filter [on|off|status]         # 广告过滤总开关（写 settings 表，运行中的 DNS 服务立即生效）
 ./adsentry.sh wechat                         # 微信朋友圈 / 公众号广告自检（广告域名是否拦住、内容域名是否放行）
 ./adsentry.sh train [--epochs 15]            # 用当前规则库重训 AI 模型
 ./adsentry.sh analyze [--hours 24] [--threshold 0.55] [--top 25] [--llm] [--apply] [--json]
@@ -200,7 +230,7 @@ adsentry/
 │   ├── config.py               # 路径与默认值（ADSENTRY_HOME 可覆盖）
 │   ├── rules.py                # 规则解析/匹配/RuleStore 热重载
 │   ├── dnsserver.py            # UDP DNS 代理（asyncio）+ 报文解析
-│   ├── storage.py              # SQLite：query_log / candidates / summary
+│   ├── storage.py              # SQLite：query_log / candidates / settings（过滤开关） / summary
 │   ├── webui.py                # 控制台 HTTP 服务与 API
 │   ├── web/index.html          # 单文件控制台页面（无外部依赖）
 │   ├── runtime.py              # 进程内共享状态
@@ -221,14 +251,14 @@ adsentry/
 ├── scripts/
 │   ├── set_dns.sh              # sudo：把当前网卡 DNS 指向 127.0.0.1
 │   └── unset_dns.sh            # sudo：恢复系统默认 DNS
-└── tests/test_core.py          # 21 个单测（规则/微信专项/DNS 报文/真实 UDP 服务/特征/模型/存储/端到端 AI 扫描）
+└── tests/test_core.py          # 24 个单测（规则/微信专项/过滤开关/DNS 报文/真实 UDP 服务/特征/模型/存储/端到端 AI 扫描/控制台 API）
 ```
 
 ## 7. 测试
 
 ```bash
 cd adsentry
-python3 -m unittest discover -s tests -v     # 21 个用例，约 0.5s；使用临时目录，不碰 data/
+python3 -m unittest discover -s tests -v     # 24 个用例，约 1.5s；使用临时目录，不碰 data/
 ```
 
 ## 8. 与 Jinx 的差距 / 下一步路线

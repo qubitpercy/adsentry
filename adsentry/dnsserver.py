@@ -1,10 +1,11 @@
 """本地 DNS 代理（UDP）。
 
-流程：收到查询 → 解析问题区 → 规则匹配
-  - 命中拦截规则：直接返回 0.0.0.0（A）/ ::（AAAA），不访问上游
-  - 其余（含显式放行）：转发到上游 DNS，把原始应答回给客户端
+流程：收到查询 → 解析问题区 → 检查过滤总开关（settings 表，控制台/CLI 可实时切换）
+  - 过滤开启 且 命中拦截规则：直接返回 0.0.0.0（A）/ ::（AAAA），不访问上游
+  - 其余（含显式放行、过滤关闭）：转发到上游 DNS，把原始应答回给客户端
   - 所有上游都超时：返回 SERVFAIL
-每次查询都会异步写入 query_log（包含放行的请求，供 AI 分析“漏网”域名）。
+每次查询都会异步写入 query_log（包含放行的请求，供 AI 分析“漏网”域名）；
+过滤关闭期间的放行记录 source 标记为「过滤关闭」，方便统计页区分。
 """
 
 from __future__ import annotations
@@ -273,6 +274,15 @@ class DNSProxy:
         except asyncio.QueueFull:
             pass
 
+    def _filtering_enabled(self) -> bool:
+        """过滤总开关（每次查询都读 settings 表，控制台/CLI 切换后下一条查询立即生效）。"""
+        if self._conn is None:
+            return True
+        try:
+            return storage.filter_enabled(self._conn)
+        except Exception:  # noqa: BLE001 - 开关读取失败时保持默认：继续过滤
+            return True
+
     async def _handle(self, data: bytes, addr, transport) -> None:
         t0 = time.monotonic()
         try:
@@ -281,11 +291,17 @@ class DNSProxy:
             return
         ts = time.time()
         self.counter["queries"] += 1
-        m = self.rule_store.rules.match(qname)
-        matched_rule = m.rule or ""
-        matched_source = m.source or ""
+        if self._filtering_enabled():
+            m = self.rule_store.rules.match(qname)
+            matched_rule = m.rule or ""
+            matched_source = m.source or ""
+        else:
+            # 总开关关闭：不匹配规则，全部放行转发
+            m = None
+            matched_rule = ""
+            matched_source = "过滤关闭"
 
-        if m.action == "block":
+        if m is not None and m.action == "block":
             self.counter["blocked"] += 1
             answer_ip = "0.0.0.0" if qtype == 1 else "::"
             transport.sendto(build_response(data, qend, qtype, 0, answer_ip), addr)

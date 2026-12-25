@@ -219,10 +219,18 @@ def cmd_query(args) -> None:
         verdict = "已放行（无应答记录）"
     detail = ", ".join(f"{a['type']}={a['data']}" for a in answers) or "-"
 
-    # 本地规则视角：解释为什么被拦/放行
+    # 本地规则视角：解释为什么被拦/放行；同时看过滤总开关，避免开关关闭时仍显示“命中规则”
     try:
         m = RuleStore(config.rules_dir()).rules.match(args.domain)
-        if m.action in ("block", "allow"):
+        conn = storage.open_db(config.db_path())
+        try:
+            filtering_on = storage.filter_enabled(conn)
+        finally:
+            conn.close()
+        if not filtering_on:
+            would = f"本应命中 {m.rule}（{m.source}）" if m.action == "block" else "本来也未命中规则"
+            note = f" | 过滤已关闭，未拦截（{would}）"
+        elif m.action in ("block", "allow"):
             note = f" | 规则 {m.rule}（{m.source}）"
         else:
             note = " | 未命中任何规则"
@@ -254,11 +262,13 @@ def cmd_stats(args) -> None:
     try:
         s = storage.summary(conn)
         cc = storage.candidate_counts(conn)
+        filter_on = storage.filter_enabled(conn)
         store = RuleStore(config.rules_dir())
     finally:
         conn.close()
 
     rate = f"{s['today_block_rate'] * 100:.1f}%"
+    print(f"过滤开关 {'开启' if filter_on else '关闭（所有域名直接转发，不拦截）'}")
     print(f"今日查询 {s['today_total']}  今日拦截 {s['today_blocked']}  拦截率 {rate}")
     print(f"累计查询 {s['all_total']}  累计拦截 {s['all_blocked']}")
     print(f"规则总数 {store.rules.total_rules()}（{_fmt_counts(store.rules.counts) or '无'}）")
@@ -267,6 +277,26 @@ def cmd_stats(args) -> None:
         print("今日拦截 Top：")
         for item in s["top_blocked"]:
             print(f"  {item['count']:>6}  {item['domain']}")
+
+
+# ---------------------------------------------------------------- filter 开关
+
+def cmd_filter(args) -> None:
+    """广告过滤总开关：on / off / status（写 settings 表，运行中的 DNS 服务实时生效）。"""
+    conn = _open()
+    try:
+        if args.state == "on":
+            storage.set_filter_enabled(conn, True)
+        elif args.state == "off":
+            storage.set_filter_enabled(conn, False)
+        enabled = storage.filter_enabled(conn)
+    finally:
+        conn.close()
+    if enabled:
+        print("[✓] 广告过滤：开启 —— 命中规则的域名返回 0.0.0.0 / :: 被拦截")
+    else:
+        print("[✓] 广告过滤：关闭 —— 所有域名直接转发上游，不再拦截（日志来源标记「过滤关闭」，今日拦截数不再增长）")
+    print("    控制台右上角有同一个开关；运行中的 DNS 服务下一条查询立即按新状态处理，不用重启。")
 
 
 # ---------------------------------------------------------------- wechat
@@ -523,6 +553,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("stats", help="查看汇总统计")
     p.set_defaults(func=cmd_stats)
+
+    p = sub.add_parser("filter", help="广告过滤总开关：开启 / 关闭 / 查看状态")
+    p.add_argument("state", nargs="?", default="status", choices=["on", "off", "status"],
+                   help="on 开启过滤 / off 关闭过滤 / status 查看（默认）")
+    p.set_defaults(func=cmd_filter)
 
     p = sub.add_parser("wechat", help="微信朋友圈 / 公众号广告防护自检（看广告域名是否拦住、内容域名是否放行）")
     p.set_defaults(func=cmd_wechat)

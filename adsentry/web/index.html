@@ -24,7 +24,26 @@ h1 { margin:0; font-size:20px; letter-spacing:.2px; }
   padding:8px 14px; border-radius:999px; font-size:13px; box-shadow:0 2px 10px rgba(24,33,53,.04); max-width:100%; }
 .dot { width:8px; height:8px; border-radius:50%; background:#b8c0d0; flex:0 0 auto; }
 .dot.on { background:var(--green); box-shadow:0 0 0 4px rgba(26,157,90,.15); }
+.dot.warn { background:#f79009; box-shadow:0 0 0 4px rgba(247,144,9,.16); }
 .dot.off { background:var(--red); box-shadow:0 0 0 4px rgba(229,72,77,.12); }
+.top-right { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.switch { display:flex; align-items:center; gap:8px; background:#fff; border:1px solid var(--line);
+  padding:5px 12px 5px 9px; border-radius:999px; font-size:13px; cursor:pointer; user-select:none;
+  box-shadow:0 2px 10px rgba(24,33,53,.04); position:relative; }
+.switch input { position:absolute; opacity:0; width:0; height:0; }
+.switch .track { width:38px; height:22px; border-radius:999px; background:#cfd6e4; position:relative;
+  transition:background .2s; flex:0 0 auto; }
+.switch .knob { position:absolute; top:3px; left:3px; width:16px; height:16px; border-radius:50%; background:#fff;
+  transition:left .2s; box-shadow:0 1px 3px rgba(0,0,0,.25); }
+.switch input:checked + .track { background:var(--green); }
+.switch input:checked + .track .knob { left:19px; }
+.switch .switch-text { font-weight:600; color:var(--red); min-width:52px; }
+.switch input:checked ~ .switch-text { color:var(--green); }
+.switch.busy { opacity:.55; pointer-events:none; }
+.switch input:focus-visible + .track { outline:2px solid var(--brand); outline-offset:2px; }
+.banner { display:none; margin-bottom:14px; padding:10px 14px; border-radius:12px; background:#fff4e5;
+  border:1px solid #f7c98b; color:#8a4b00; font-size:13px; }
+.banner.show { display:block; }
 
 .stats { display:grid; grid-template-columns:repeat(5, 1fr); gap:14px; margin-bottom:16px; }
 .card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:16px 18px;
@@ -125,8 +144,17 @@ footer { display:flex; justify-content:space-between; color:var(--muted); font-s
         <p class="sub">本地 DNS 广告过滤 · AI 漏网请求分析</p>
       </div>
     </div>
-    <div class="status"><span class="dot" id="status-dot"></span><span id="status-text">连接中…</span></div>
+    <div class="top-right">
+      <label class="switch" id="filter-switch" title="广告过滤总开关：关闭后所有域名直接转发上游，不再拦截（立即生效）">
+        <input type="checkbox" id="filter-toggle" checked />
+        <span class="track"><span class="knob"></span></span>
+        <span class="switch-text" id="filter-text">过滤开启</span>
+      </label>
+      <div class="status"><span class="dot" id="status-dot"></span><span id="status-text">连接中…</span></div>
+    </div>
   </header>
+
+  <div class="banner" id="filter-banner">⚠ 广告过滤已关闭：DNS 照常解析（全部转发上游），但不会拦截任何域名；日志来源会标记「过滤关闭」，今日拦截数不会增长。点右上角开关可重新开启。</div>
 
   <section class="stats">
     <div class="card"><div class="label">今日拦截</div><div class="value" id="s-blocked">–</div><div class="hint" id="s-total">今日查询 –</div></div>
@@ -219,9 +247,19 @@ footer { display:flex; justify-content:space-between; color:var(--muted); font-s
 
   function renderStatus(st) {
     var dot = $('status-dot'), text = $('status-text');
+    var filterOn = st.filter_enabled !== false;
+    var cb = $('filter-toggle');
+    if (cb) cb.checked = filterOn;
+    $('filter-text').textContent = filterOn ? '过滤开启' : '过滤关闭';
+    $('filter-banner').className = 'banner' + (filterOn ? '' : ' show');
     if (st.dns_running) {
-      dot.className = 'dot on';
-      text.textContent = 'DNS 守护中 · ' + st.dns_host + ':' + st.dns_port + ' → ' + ((st.upstreams || []).join(', ') || '-');
+      if (filterOn) {
+        dot.className = 'dot on';
+        text.textContent = 'DNS 守护中 · ' + st.dns_host + ':' + st.dns_port + ' → ' + ((st.upstreams || []).join(', ') || '-');
+      } else {
+        dot.className = 'dot warn';
+        text.textContent = 'DNS 运行中 · 过滤已关闭（仅转发）· ' + st.dns_host + ':' + st.dns_port;
+      }
     } else {
       dot.className = 'dot off';
       text.textContent = 'DNS 服务未启动（仅查看）';
@@ -285,7 +323,7 @@ footer { display:flex; justify-content:space-between; color:var(--muted); font-s
       var txt = r.action === 'blocked' ? '拦截' : (r.action === 'allowed' ? '放行' : '错误');
       var rule = r.rule
         ? '<span class="rule">' + esc(r.rule) + '</span><span class="src">' + esc(r.source) + '</span>'
-        : '<span class="muted">—</span>';
+        : (r.source ? '<span class="src">' + esc(r.source) + '</span>' : '<span class="muted">—</span>');
       return '<tr>'
         + '<td class="time">' + fmtTime(r.ts) + '</td>'
         + '<td class="domain" title="' + esc(r.domain) + '">' + esc(r.domain) + '</td>'
@@ -334,6 +372,26 @@ footer { display:flex; justify-content:space-between; color:var(--muted); font-s
       $('status-text').textContent = '控制台接口异常：' + err.message;
     }
   }
+
+  $('filter-toggle').addEventListener('change', async function (e) {
+    var want = e.target.checked;
+    var wrap = $('filter-switch');
+    wrap.classList.add('busy');
+    try {
+      var res = await api('/api/filter', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({enabled: want})
+      });
+      toast(res.message || (want ? '广告过滤已开启' : '广告过滤已关闭'));
+      await refreshAll();
+    } catch (err) {
+      e.target.checked = !want;
+      toast(err.message, true);
+    } finally {
+      wrap.classList.remove('busy');
+    }
+  });
 
   $('cand-list').addEventListener('click', async function (e) {
     var btn = e.target.closest('button[data-act]');

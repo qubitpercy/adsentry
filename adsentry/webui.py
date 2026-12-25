@@ -2,10 +2,11 @@
 
 页面：adsentry/web/index.html（单文件，内联 CSS/JS）
 API：
-  GET  /api/status       运行状态、规则/模型信息
+  GET  /api/status       运行状态、规则/模型信息、过滤开关状态
   GET  /api/summary      统计汇总 + 今日 24 小时分布 + 今日拦截 Top
   GET  /api/logs         最近日志（?limit=&action=&q=）
   GET  /api/candidates   AI 候选（?status=pending|blocked|dismissed|all）
+  POST /api/filter       {"enabled": true|false} 开关广告过滤（立即生效）
   POST /api/candidates   {"id": 1, "action": "block" | "dismiss"}
   POST /api/scan         立即用 AI 扫描一次日志
 """
@@ -74,11 +75,17 @@ def make_handler(ctx: Dict):
                 model_meta = LogisticModel.load(ctx["model_path"]).meta
             except (OSError, ValueError):
                 pass
+            conn = self._conn()
+            try:
+                filter_on = storage.filter_enabled(conn)
+            finally:
+                conn.close()
             return {
                 "dns_running": bool(getattr(runtime, "dns_running", False)),
                 "dns_host": getattr(runtime, "dns_host", ""),
                 "dns_port": getattr(runtime, "dns_port", 0),
                 "upstreams": list(getattr(runtime, "upstreams", ()) or ()),
+                "filter_enabled": bool(filter_on),
                 "rules_total": ruleset.total_rules(),
                 "rules_by_source": dict(ruleset.counts),
                 "model": model_meta,
@@ -148,6 +155,8 @@ def make_handler(ctx: Dict):
             except (ValueError, TypeError):
                 body = {}
             try:
+                if parsed.path == "/api/filter":
+                    return self._set_filter(body)
                 if parsed.path == "/api/candidates":
                     return self._decide(body)
                 if parsed.path == "/api/scan":
@@ -156,6 +165,26 @@ def make_handler(ctx: Dict):
             except Exception as exc:  # noqa: BLE001
                 traceback.print_exc()
                 return self._send_json({"error": str(exc)}, 500)
+
+        def _set_filter(self, body: Dict):
+            """广告过滤总开关：写 settings 表，DNS 服务每条查询实时读取，无需重启。"""
+            enabled = body.get("enabled")
+            if isinstance(enabled, str):
+                enabled = enabled.strip().lower() in ("1", "true", "on", "yes")
+            if enabled is None:
+                return self._send_json({"error": "缺少 enabled 字段"}, 400)
+            enabled = bool(enabled)
+            conn = self._conn()
+            try:
+                storage.set_filter_enabled(conn, enabled)
+            finally:
+                conn.close()
+            return self._send_json({
+                "ok": True,
+                "filter_enabled": enabled,
+                "message": "广告过滤已开启：命中规则的域名恢复拦截" if enabled
+                           else "广告过滤已关闭：所有域名直接转发上游，不再拦截",
+            })
 
         def _decide(self, body: Dict):
             try:

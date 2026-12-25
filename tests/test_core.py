@@ -121,6 +121,89 @@ class WeChatRuleTests(unittest.TestCase):
         self.assertEqual(self.rs.match("wxa.wxs.qq.com").action, "block")
 
 
+class FilterSwitchTests(unittest.TestCase):
+    """过滤总开关：settings 表持久化，跨连接（控制台 / CLI / DNS 服务）立即可见。"""
+
+    def setUp(self):
+        self.db = Path(tempfile.mkdtemp(prefix="adsentry-filter-")) / "switch.db"
+        self.conn = storage.open_db(self.db)
+        storage.init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+
+    def test_default_on_and_toggle(self):
+        self.assertTrue(storage.filter_enabled(self.conn))
+        storage.set_filter_enabled(self.conn, False)
+        self.assertFalse(storage.filter_enabled(self.conn))
+        # 另一个连接（模拟 CLI / 控制台 / DNS 进程各自打开连接）也能立刻看到
+        conn2 = storage.open_db(self.db)
+        try:
+            self.assertFalse(storage.filter_enabled(conn2))
+            storage.set_filter_enabled(conn2, True)
+        finally:
+            conn2.close()
+        self.assertTrue(storage.filter_enabled(self.conn))
+
+
+class WebFilterApiTests(unittest.TestCase):
+    """控制台 API：/api/status 带开关状态，POST /api/filter 切换。"""
+
+    def test_status_and_toggle_api(self):
+        import json
+        import threading
+        import urllib.request
+        from adsentry.webui import start_ui
+
+        db = Path(tempfile.mkdtemp(prefix="adsentry-ui-")) / "ui.db"
+        conn = storage.open_db(db)
+        storage.init_db(conn)
+        conn.close()
+        ctx = {
+            "db_path": db,
+            "rule_store": RuleStore(config.rules_dir()),
+            "runtime": Runtime(),
+            "model_path": TMP_HOME / "no-such-model.json",
+            "threshold": 0.55,
+            "scan_hours": 24,
+            "scan_lock": threading.Lock(),
+        }
+        httpd = start_ui("127.0.0.1", 0, ctx)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        try:
+            with urllib.request.urlopen(base + "/api/status") as r:
+                st = json.loads(r.read().decode("utf-8"))
+            self.assertTrue(st["filter_enabled"])
+
+            req = urllib.request.Request(
+                base + "/api/filter",
+                data=json.dumps({"enabled": False}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as r:
+                res = json.loads(r.read().decode("utf-8"))
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["filter_enabled"])
+
+            with urllib.request.urlopen(base + "/api/status") as r:
+                st2 = json.loads(r.read().decode("utf-8"))
+            self.assertFalse(st2["filter_enabled"])
+
+            req = urllib.request.Request(
+                base + "/api/filter",
+                data=json.dumps({"enabled": True}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as r:
+                res2 = json.loads(r.read().decode("utf-8"))
+            self.assertTrue(res2["filter_enabled"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
 class DnsTests(unittest.TestCase):
     def test_build_query_and_parse_question(self):
         pkt = build_query("pos.baidu.com", 1, tid=0x1234)
@@ -191,6 +274,56 @@ class DNSProxyTests(unittest.IsolatedAsyncioTestCase):
         finally:
             conn.close()
         self.assertTrue(any(r["domain"] == "pos.baidu.com" and r["action"] == "blocked" for r in rows))
+
+    async def test_filter_switch_off_forwards_without_blocking(self):
+        """过滤开关关闭后，本该被拦的域名不再返回 0.0.0.0（改为转发上游），日志标记「过滤关闭」；再打开恢复拦截。"""
+        db = Path(tempfile.mkdtemp(prefix="adsentry-proxy-sw-")) / "proxy.db"
+        store = RuleStore(config.rules_dir())
+        # 上游故意用本机没有 DNS 监听的 127.0.0.1：关闭过滤后转发失败 → SERVFAIL，绝不会是 0.0.0.0
+        proxy = DNSProxy("127.0.0.1", 0, store, ["127.0.0.1"], db, upstream_timeout=0.3)
+        await proxy.start()
+        loop = asyncio.get_running_loop()
+
+        async def ask(domain):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.settimeout(3)
+            try:
+                sock.sendto(build_query(domain, 1), ("127.0.0.1", proxy.bound_port))
+                data, _addr = await asyncio.wait_for(loop.run_in_executor(None, sock.recvfrom, 4096), 3)
+            finally:
+                sock.close()
+            return parse_response(data)
+
+        def flip(enabled):
+            conn = storage.open_db(db)
+            try:
+                storage.set_filter_enabled(conn, enabled)
+            finally:
+                conn.close()
+
+        try:
+            r1 = await ask("wxa.wxs.qq.com")
+            self.assertEqual(r1["answers"][0]["data"], "0.0.0.0")
+
+            flip(False)  # 相当于控制台点开关 / CLI filter off
+            r2 = await ask("wxa.wxs.qq.com")
+            self.assertNotIn("0.0.0.0", [a["data"] for a in r2["answers"]])
+            self.assertEqual(r2["rcode"], 2)  # 上游不可达 → SERVFAIL，说明确实走了转发
+
+            flip(True)
+            r3 = await ask("wxa.wxs.qq.com")
+            self.assertEqual(r3["answers"][0]["data"], "0.0.0.0")
+            await asyncio.sleep(0.4)  # 等异步日志写入
+        finally:
+            await proxy.stop()
+
+        conn = storage.open_db(db)
+        try:
+            rows = [r for r in storage.query_logs(conn, limit=20) if r["domain"] == "wxa.wxs.qq.com"]
+        finally:
+            conn.close()
+        self.assertEqual(len([r for r in rows if r["action"] == "blocked"]), 2)
+        self.assertEqual(len([r for r in rows if r["source"] == "过滤关闭"]), 1)
 
 
 class FeatureTests(unittest.TestCase):

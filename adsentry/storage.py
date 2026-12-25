@@ -35,6 +35,11 @@ CREATE TABLE IF NOT EXISTS candidates (
     updated_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_candidates_status ON candidates(status);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
 """
 
 
@@ -51,6 +56,33 @@ def open_db(db_path: Path) -> sqlite3.Connection:
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
     conn.commit()
+
+
+# ---------------------------------------------------------------- settings / 过滤开关
+
+FILTER_KEY = "filter_enabled"
+
+
+def get_setting(conn: sqlite3.Connection, key: str, default: Optional[str] = None) -> Optional[str]:
+    try:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    except sqlite3.Error:
+        return default
+    return row["value"] if row is not None else default
+
+
+def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?, ?)", (key, str(value)))
+    conn.commit()
+
+
+def filter_enabled(conn: sqlite3.Connection) -> bool:
+    """过滤总开关，默认开启。控制台、CLI、DNS 服务共用这一份（存在 settings 表）。"""
+    return get_setting(conn, FILTER_KEY, "1") != "0"
+
+
+def set_filter_enabled(conn: sqlite3.Connection, enabled: bool) -> None:
+    set_setting(conn, FILTER_KEY, "1" if enabled else "0")
 
 
 # ---------------------------------------------------------------- query_log
