@@ -91,7 +91,9 @@ def make_handler(ctx: Dict):
                 "model": model_meta,
                 "threshold": ctx["threshold"],
                 "scan_hours": ctx["scan_hours"],
+                "scan_interval": getattr(runtime, "scan_interval", 0),
                 "last_scan": getattr(runtime, "last_scan", None),
+                "last_scan_source": getattr(runtime, "last_scan_source", ""),
                 "last_candidates": getattr(runtime, "last_candidates", None),
             }
 
@@ -229,6 +231,7 @@ def make_handler(ctx: Dict):
                     threshold=ctx["threshold"],
                 )
                 ctx["runtime"].last_scan = time.time()
+                ctx["runtime"].last_scan_source = "manual"
                 ctx["runtime"].last_candidates = len(cands)
             finally:
                 lock.release()

@@ -267,7 +267,11 @@ footer { display:flex; justify-content:space-between; color:var(--muted); font-s
     $('s-rules').textContent = st.rules_total;
     var src = st.rules_by_source || {};
     $('s-rules-hint').textContent = Object.keys(src).map(function (k) { return k + ' ' + src[k]; }).join(' · ') || '暂无规则';
-    $('s-scan').textContent = st.last_scan ? ('上次扫描 ' + fmtClock(st.last_scan)) : '尚未扫描';
+    var scanSrc = st.last_scan_source === 'auto' ? '自动' : (st.last_scan_source === 'manual' ? '手动' : '');
+    var scanEvery = st.scan_interval > 0 ? ('（每 ' + Math.round(st.scan_interval / 60) + ' 分钟自动扫描）') : '';
+    $('s-scan').textContent = st.last_scan
+      ? ('上次' + scanSrc + '扫描 ' + fmtClock(st.last_scan) + scanEvery)
+      : '尚未扫描';
     var m = st.model || {}, mt = m.metrics || {};
     $('foot-model').textContent = m.trained_at
       ? ('模型训练于 ' + new Date(m.trained_at * 1000).toLocaleString('zh-CN', {hour12: false})

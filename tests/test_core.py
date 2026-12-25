@@ -174,6 +174,10 @@ class WebFilterApiTests(unittest.TestCase):
             with urllib.request.urlopen(base + "/api/status") as r:
                 st = json.loads(r.read().decode("utf-8"))
             self.assertTrue(st["filter_enabled"])
+            # 自动扫描状态字段（供控制台显示「上次自动/手动扫描」）
+            self.assertEqual(st["scan_interval"], 0)
+            self.assertEqual(st["last_scan_source"], "")
+            self.assertIsNone(st["last_scan"])
 
             req = urllib.request.Request(
                 base + "/api/filter",

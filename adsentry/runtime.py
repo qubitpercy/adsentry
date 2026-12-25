@@ -15,3 +15,5 @@ class Runtime:
         self.started_at: float = time.time()
         self.last_scan: Optional[float] = None
         self.last_candidates: Optional[int] = None
+        self.scan_interval: int = 0          # 自动扫描间隔（秒），0 = 关闭自动扫描
+        self.last_scan_source: str = ""      # "auto"（后台定时）| "manual"（控制台「立即扫描」）

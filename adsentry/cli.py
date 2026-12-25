@@ -84,6 +84,7 @@ def cmd_serve(args) -> None:
 
     runtime = Runtime()
     runtime.upstreams = tuple(args.upstream or config.DEFAULT_UPSTREAMS)
+    runtime.scan_interval = args.scan_interval
 
     httpd = None
     if args.ui:
@@ -129,7 +130,18 @@ async def _serve_async(args, store: RuleStore, runtime: Runtime) -> None:
 
     tasks: List[asyncio.Task] = []
     if args.scan_interval > 0:
-        tasks.append(loop.create_task(_scan_loop(args, store, runtime)))
+        scan_task = loop.create_task(_scan_loop(args, store, runtime))
+        tasks.append(scan_task)
+
+        def _scan_done(t: asyncio.Task) -> None:
+            """自动扫描循环如果意外退出（比如未捕获异常），至少留下一条日志。"""
+            if t.cancelled():
+                return
+            exc = t.exception()
+            if exc is not None:
+                print(f"[AI] 自动扫描循环异常退出：{exc!r}", flush=True)
+
+        scan_task.add_done_callback(_scan_done)
 
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -159,18 +171,19 @@ async def _scan_loop(args, store: RuleStore, runtime: Runtime) -> None:
                 25,
             )
             runtime.last_scan = time.time()
+            runtime.last_scan_source = "auto"
             runtime.last_candidates = len(cands)
             stamp = datetime.now().strftime("%H:%M:%S")
             if cands:
                 top = cands[0]
                 print(f"[AI] {stamp} 扫描最近 {args.hours}h 日志：{len(cands)} 个可疑候选，"
-                      f"最高分 {top['hostname']} ({top['score']:.2f})")
+                      f"最高分 {top['hostname']} ({top['score']:.2f})", flush=True)
             else:
-                print(f"[AI] {stamp} 扫描最近 {args.hours}h 日志：没有新的可疑候选")
+                print(f"[AI] {stamp} 扫描最近 {args.hours}h 日志：没有新的可疑候选", flush=True)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
-            print("[AI] 扫描失败:", exc)
+            print("[AI] 扫描失败:", exc, flush=True)
         await asyncio.sleep(args.scan_interval)
 
 
