@@ -1,0 +1,217 @@
+"""本地 Web 控制台（stdlib http.server，无第三方依赖）。
+
+页面：adsentry/web/index.html（单文件，内联 CSS/JS）
+API：
+  GET  /api/status       运行状态、规则/模型信息
+  GET  /api/summary      统计汇总 + 今日 24 小时分布 + 今日拦截 Top
+  GET  /api/logs         最近日志（?limit=&action=&q=）
+  GET  /api/candidates   AI 候选（?status=pending|blocked|dismissed|all）
+  POST /api/candidates   {"id": 1, "action": "block" | "dismiss"}
+  POST /api/scan         立即用 AI 扫描一次日志
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Dict
+from urllib.parse import parse_qs, urlparse
+
+from . import config, storage
+from .ai import analyzer
+from .ai.model import LogisticModel
+from .rules import append_user_rule
+
+PAGE_PATH = Path(__file__).resolve().parent / "web" / "index.html"
+
+
+def make_handler(ctx: Dict):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "AdSentryUI/0.1"
+
+        # 静默默认访问日志，避免刷屏
+        def log_message(self, fmt, *args):  # noqa: A003
+            return
+
+        # -- 响应工具
+        def _send_json(self, obj, status: int = 200) -> None:
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_html(self) -> None:
+            try:
+                body = PAGE_PATH.read_bytes()
+            except OSError:
+                self._send_json({"error": "web/index.html 不存在"}, 500)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _conn(self):
+            conn = storage.open_db(ctx["db_path"])
+            storage.init_db(conn)
+            return conn
+
+        # -- 状态
+        def _status(self) -> Dict:
+            runtime = ctx["runtime"]
+            ruleset = ctx["rule_store"].rules
+            model_meta: Dict = {}
+            try:
+                model_meta = LogisticModel.load(ctx["model_path"]).meta
+            except (OSError, ValueError):
+                pass
+            return {
+                "dns_running": bool(getattr(runtime, "dns_running", False)),
+                "dns_host": getattr(runtime, "dns_host", ""),
+                "dns_port": getattr(runtime, "dns_port", 0),
+                "upstreams": list(getattr(runtime, "upstreams", ()) or ()),
+                "rules_total": ruleset.total_rules(),
+                "rules_by_source": dict(ruleset.counts),
+                "model": model_meta,
+                "threshold": ctx["threshold"],
+                "scan_hours": ctx["scan_hours"],
+                "last_scan": getattr(runtime, "last_scan", None),
+                "last_candidates": getattr(runtime, "last_candidates", None),
+            }
+
+        # -- GET
+        def do_GET(self):  # noqa: N802
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
+            try:
+                if path in ("/", "/index.html"):
+                    return self._send_html()
+
+                if path == "/api/status":
+                    return self._send_json(self._status())
+
+                if path == "/api/summary":
+                    conn = self._conn()
+                    try:
+                        data = storage.summary(conn)
+                        data["candidate_counts"] = storage.candidate_counts(conn)
+                    finally:
+                        conn.close()
+                    return self._send_json(data)
+
+                if path == "/api/logs":
+                    try:
+                        limit = min(500, max(1, int(qs.get("limit", ["120"])[0])))
+                    except ValueError:
+                        limit = 120
+                    action = qs.get("action", [""])[0] or None
+                    if action in ("all", ""):
+                        action = None
+                    q = qs.get("q", [""])[0].strip() or None
+                    conn = self._conn()
+                    try:
+                        rows = storage.query_logs(conn, limit=limit, action=action, q=q)
+                    finally:
+                        conn.close()
+                    return self._send_json({"logs": rows})
+
+                if path == "/api/candidates":
+                    status = qs.get("status", ["pending"])[0]
+                    conn = self._conn()
+                    try:
+                        rows = storage.list_candidates(conn, status=None if status == "all" else status)
+                    finally:
+                        conn.close()
+                    return self._send_json({"candidates": rows})
+
+                return self._send_json({"error": "not found"}, 404)
+            except Exception as exc:  # noqa: BLE001
+                traceback.print_exc()
+                return self._send_json({"error": str(exc)}, 500)
+
+        # -- POST
+        def do_POST(self):  # noqa: N802
+            parsed = urlparse(self.path)
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length) or b"{}")
+            except (ValueError, TypeError):
+                body = {}
+            try:
+                if parsed.path == "/api/candidates":
+                    return self._decide(body)
+                if parsed.path == "/api/scan":
+                    return self._scan()
+                return self._send_json({"error": "not found"}, 404)
+            except Exception as exc:  # noqa: BLE001
+                traceback.print_exc()
+                return self._send_json({"error": str(exc)}, 500)
+
+        def _decide(self, body: Dict):
+            try:
+                cid = int(body.get("id"))
+            except (TypeError, ValueError):
+                return self._send_json({"error": "缺少候选 id"}, 400)
+            action = body.get("action")
+            if action not in ("block", "dismiss"):
+                return self._send_json({"error": "未知操作"}, 400)
+
+            conn = self._conn()
+            try:
+                row = storage.get_candidate(conn, cid)
+                if row is None:
+                    return self._send_json({"error": "候选不存在"}, 404)
+                host = row["hostname"]
+                allow = action == "dismiss"
+                append_user_rule(config.rules_dir(), host, allow=allow)
+                storage.set_candidate_status(conn, cid, "dismissed" if allow else "blocked")
+            finally:
+                conn.close()
+
+            ctx["rule_store"].reload()
+            return self._send_json({
+                "ok": True,
+                "hostname": host,
+                "action": action,
+                "message": f"已{'放行并加入白名单' if allow else '加入拦截规则'}：{host}",
+            })
+
+        def _scan(self):
+            lock: threading.Lock = ctx["scan_lock"]
+            if not lock.acquire(blocking=False):
+                return self._send_json({"ok": False, "error": "已有扫描在进行中"}, 409)
+            try:
+                cands = analyzer.run_scan(
+                    ctx["db_path"],
+                    ctx["rule_store"].rules,
+                    ctx["model_path"],
+                    config.rules_dir(),
+                    hours=ctx["scan_hours"],
+                    threshold=ctx["threshold"],
+                )
+                ctx["runtime"].last_scan = time.time()
+                ctx["runtime"].last_candidates = len(cands)
+            finally:
+                lock.release()
+            return self._send_json({"ok": True, "count": len(cands)})
+
+    return Handler
+
+
+def start_ui(host: str, port: int, ctx: Dict) -> ThreadingHTTPServer:
+    """后台线程启动控制台，返回 httpd（调用方负责 shutdown）。"""
+    httpd = ThreadingHTTPServer((host, port), make_handler(ctx))
+    httpd.daemon_threads = True
+    thread = threading.Thread(target=httpd.serve_forever, name="adsentry-ui", daemon=True)
+    thread.start()
+    return httpd

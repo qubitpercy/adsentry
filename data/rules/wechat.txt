@@ -1,0 +1,40 @@
+# 微信广告专项规则（重点：朋友圈 / 公众号文章 / 小程序里的广告）
+#
+# 规则来源标记为「微信广告」。默认由 load_rules_from_dir 自动加载。
+#
+# 机制与效果（详见 README 的「微信朋友圈 / 公众号广告」一节）：
+#   - 朋友圈广告：由腾讯广告（ADQ）服务端插入朋友圈信息流，属于原生信息流广告。
+#     DNS 层无法把广告条目从信息流里删掉，只能让广告素材/点击上报域名解析失败
+#     （广告位还在，图片/视频空白，点击/曝光统计失效）。
+#   - 公众号文章广告（文中 / 底部 / 互选）：由 https://mp.weixin.qq.com/mp/getappmsgad
+#     返回的 JSON 下发，和文章同域，DNS 拦不到 —— 需要 HTTPS MITM 响应改写
+#     （Surge / Quantumult X 的 Wechat.js 脚本做法，本原型暂未实现，见 README 路线图）。
+#   - 广告素材域名集中在 wxs.qq.com 以及 wxsns*/vweixinthumb 这几个 tc.qq.com / video.qq.com 域名上。
+#
+# 明确不要拦（会破坏正常功能）：
+#   mp.weixin.qq.com      公众号文章本体、文章接口（getappmsgad 也在这个域下）
+#   channels.weixin.qq.com 视频号入口
+#   res.wx.qq.com / mmbiz.qpic.cn / mpvideo.qpic.cn / wx.qq.com  公众号静态资源、图片、视频
+#   dns.weixin.qq.com / aedns.weixin.qq.com  微信 HTTPDNS（部分 hosts 列表会拦，风险未知，这里不拦）
+
+# ---------- 微信广告素材：wxs.qq.com 整域（主流规则集做法，覆盖 wxa/wximg/wxsmw/wxsnsdy/wxsnsdythumb 等子域）----------
+||wxs.qq.com^
+# 若发现个别公众号/小程序图片或视频加载失败，删掉上面那行，改成下面逐条（按需取消注释）：
+# ||wxa.wxs.qq.com^          # 公众号广告 / 小程序开屏广告
+# ||wximg.wxs.qq.com^        # 小程序开屏及其他广告图片（广告位会空白 3~5 秒）
+# ||wxsmw.wxs.qq.com^        # 小程序视频广告
+# ||wxsnsdy.wxs.qq.com^      # 朋友圈动态素材
+# ||wxsnsdythumb.wxs.qq.com^ # 朋友圈缩略图素材
+
+# ---------- 朋友圈 / 腾讯广告素材 CDN ----------
+||wxsnsad.tc.qq.com^
+||wxsnsdy.tc.qq.com^
+||wxsnsdy.video.qq.com^
+||vweixinthumb.tc.qq.com^
+
+# ---------- 小程序视频广告 ----------
+||wxsmsdy.video.qq.com^
+
+# ---------- 微信广告服务 / 上报 ----------
+||ad.weixin.qq.com^
+||ad.wx.com^

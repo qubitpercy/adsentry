@@ -1,0 +1,216 @@
+"""SQLite 存储：请求日志（query_log）与 AI 候选（candidates）。"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS query_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    domain TEXT NOT NULL,
+    qtype TEXT,
+    client TEXT,
+    action TEXT NOT NULL,          -- blocked | allowed | error
+    rule TEXT,
+    source TEXT,
+    latency_ms REAL
+);
+CREATE INDEX IF NOT EXISTS idx_query_ts ON query_log(ts);
+CREATE INDEX IF NOT EXISTS idx_query_domain ON query_log(domain);
+
+CREATE TABLE IF NOT EXISTS candidates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    hostname TEXT NOT NULL UNIQUE,
+    hits INTEGER DEFAULT 0,
+    score REAL DEFAULT 0,
+    reasons TEXT DEFAULT '[]',     -- JSON 数组：中文解释
+    status TEXT DEFAULT 'pending', -- pending | blocked | dismissed
+    created_at REAL,
+    updated_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_candidates_status ON candidates(status);
+"""
+
+
+def open_db(db_path: Path) -> sqlite3.Connection:
+    db_path = Path(db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    return conn
+
+
+def init_db(conn: sqlite3.Connection) -> None:
+    conn.executescript(SCHEMA)
+    conn.commit()
+
+
+# ---------------------------------------------------------------- query_log
+
+def insert_logs(conn: sqlite3.Connection, rows: List[Dict]) -> None:
+    conn.executemany(
+        "INSERT INTO query_log(ts, domain, qtype, client, action, rule, source, latency_ms) "
+        "VALUES(:ts, :domain, :qtype, :client, :action, :rule, :source, :latency_ms)",
+        rows,
+    )
+    conn.commit()
+
+
+def query_logs(
+    conn: sqlite3.Connection,
+    limit: int = 100,
+    action: Optional[str] = None,
+    q: Optional[str] = None,
+) -> List[Dict]:
+    sql = "SELECT id, ts, domain, qtype, client, action, rule, source, latency_ms FROM query_log"
+    where: List[str] = []
+    args: List = []
+    if action:
+        where.append("action = ?")
+        args.append(action)
+    if q:
+        where.append("domain LIKE ?")
+        args.append(f"%{q}%")
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY id DESC LIMIT ?"
+    args.append(int(limit))
+    return [dict(r) for r in conn.execute(sql, args).fetchall()]
+
+
+def summary(conn: sqlite3.Connection, now: Optional[float] = None) -> Dict:
+    now = time.time() if now is None else now
+    today = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+    row = conn.execute(
+        "SELECT COUNT(*) AS total, COALESCE(SUM(action='blocked'), 0) AS blocked "
+        "FROM query_log WHERE ts >= ?", (today,)
+    ).fetchone()
+    today_total, today_blocked = int(row["total"]), int(row["blocked"])
+
+    row = conn.execute(
+        "SELECT COUNT(*) AS total, COALESCE(SUM(action='blocked'), 0) AS blocked FROM query_log"
+    ).fetchone()
+    all_total, all_blocked = int(row["total"]), int(row["blocked"])
+
+    pending = conn.execute("SELECT COUNT(*) FROM candidates WHERE status='pending'").fetchone()[0]
+
+    hourly = [{"hour": h, "total": 0, "blocked": 0} for h in range(24)]
+    rows = conn.execute(
+        "SELECT CAST((ts - ?) / 3600 AS INTEGER) AS h, COUNT(*) AS total, "
+        "COALESCE(SUM(action='blocked'), 0) AS blocked "
+        "FROM query_log WHERE ts >= ? GROUP BY h",
+        (today, today),
+    ).fetchall()
+    for r in rows:
+        h = int(r["h"])
+        if 0 <= h < 24:
+            hourly[h] = {"hour": h, "total": int(r["total"]), "blocked": int(r["blocked"])}
+
+    top_blocked = [
+        {"domain": r["domain"], "count": int(r["count"])}
+        for r in conn.execute(
+            "SELECT domain, COUNT(*) AS count FROM query_log "
+            "WHERE ts >= ? AND action='blocked' GROUP BY domain ORDER BY count DESC LIMIT 5",
+            (today,),
+        ).fetchall()
+    ]
+
+    return {
+        "today_total": today_total,
+        "today_blocked": today_blocked,
+        "today_block_rate": round(today_blocked / today_total, 4) if today_total else 0.0,
+        "all_total": all_total,
+        "all_blocked": all_blocked,
+        "pending_candidates": int(pending),
+        "hourly": hourly,
+        "top_blocked": top_blocked,
+    }
+
+
+# --------------------------------------------------------------- candidates
+
+def upsert_candidate(
+    conn: sqlite3.Connection,
+    hostname: str,
+    hits: int,
+    score: float,
+    reasons: List[str],
+    now: Optional[float] = None,
+) -> int:
+    now = time.time() if now is None else now
+    reasons_json = json.dumps(reasons, ensure_ascii=False)
+    row = conn.execute("SELECT id, status FROM candidates WHERE hostname = ?", (hostname,)).fetchone()
+    if row is None:
+        cur = conn.execute(
+            "INSERT INTO candidates(hostname, hits, score, reasons, status, created_at, updated_at) "
+            "VALUES(?, ?, ?, ?, 'pending', ?, ?)",
+            (hostname, hits, score, reasons_json, now, now),
+        )
+        cid = int(cur.lastrowid)
+    else:
+        cid = int(row["id"])
+        if row["status"] == "pending":
+            conn.execute(
+                "UPDATE candidates SET hits=?, score=?, reasons=?, updated_at=? WHERE id=?",
+                (hits, score, reasons_json, now, cid),
+            )
+        else:
+            conn.execute(
+                "UPDATE candidates SET hits=?, score=?, updated_at=? WHERE id=?",
+                (hits, score, now, cid),
+            )
+    conn.commit()
+    return cid
+
+
+def get_candidate(conn: sqlite3.Connection, cid: int) -> Optional[Dict]:
+    row = conn.execute("SELECT * FROM candidates WHERE id = ?", (cid,)).fetchone()
+    if row is None:
+        return None
+    return _candidate_row(row)
+
+
+def list_candidates(
+    conn: sqlite3.Connection, status: Optional[str] = "pending", limit: int = 50
+) -> List[Dict]:
+    sql = "SELECT * FROM candidates"
+    args: List = []
+    if status:
+        sql += " WHERE status = ?"
+        args.append(status)
+    sql += " ORDER BY score DESC, hits DESC LIMIT ?"
+    args.append(int(limit))
+    return [_candidate_row(r) for r in conn.execute(sql, args).fetchall()]
+
+
+def set_candidate_status(conn: sqlite3.Connection, cid: int, status: str) -> None:
+    conn.execute(
+        "UPDATE candidates SET status = ?, updated_at = ? WHERE id = ?",
+        (status, time.time(), cid),
+    )
+    conn.commit()
+
+
+def candidate_counts(conn: sqlite3.Connection) -> Dict[str, int]:
+    counts = {"pending": 0, "blocked": 0, "dismissed": 0}
+    for r in conn.execute("SELECT status, COUNT(*) AS c FROM candidates GROUP BY status").fetchall():
+        counts[r["status"]] = int(r["c"])
+    return counts
+
+
+def _candidate_row(row: sqlite3.Row) -> Dict:
+    d = dict(row)
+    try:
+        d["reasons"] = json.loads(d.get("reasons") or "[]")
+    except (ValueError, TypeError):
+        d["reasons"] = []
+    return d

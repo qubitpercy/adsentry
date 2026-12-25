@@ -1,0 +1,344 @@
+"""核心逻辑单元测试：python3 -m unittest discover -s tests -v"""
+
+import asyncio
+import os
+import shutil
+import socket
+import struct
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+# 用临时目录作为 ADSENTRY_HOME，避免污染真实数据
+TMP_HOME = Path(tempfile.mkdtemp(prefix="adsentry-test-"))
+shutil.copytree(ROOT / "data" / "rules", TMP_HOME / "rules")
+os.environ["ADSENTRY_HOME"] = str(TMP_HOME)
+
+from adsentry import config, storage  # noqa: E402
+from adsentry.rules import (  # noqa: E402
+    RuleSet,
+    RuleStore,
+    append_user_rule,
+    load_rules_from_dir,
+    parse_filter_line,
+)
+from adsentry.dnsserver import (  # noqa: E402
+    DNSProxy,
+    build_query,
+    build_response,
+    parse_question,
+    parse_response,
+)
+from adsentry.ai.features import extract, registrable_domain, split_domain  # noqa: E402
+from adsentry.ai.model import LogisticModel  # noqa: E402
+from adsentry.ai import analyzer  # noqa: E402
+from adsentry.runtime import Runtime  # noqa: E402
+
+
+class RuleTests(unittest.TestCase):
+    def test_parse_filter_line(self):
+        self.assertEqual(parse_filter_line("||ads.example.com^"), ("ads.example.com", False))
+        self.assertEqual(parse_filter_line("@@||ok.example.com^"), ("ok.example.com", True))
+        self.assertEqual(parse_filter_line("ads.example.com"), ("ads.example.com", False))
+        self.assertEqual(parse_filter_line("0.0.0.0 ads.example.com"), ("ads.example.com", False))
+        self.assertEqual(parse_filter_line("0.0.0.0 ads.example.com # comment"), ("ads.example.com", False))
+        self.assertEqual(parse_filter_line("||ads.example.com^$important"), ("ads.example.com", False))
+        self.assertIsNone(parse_filter_line(""))
+        self.assertIsNone(parse_filter_line("! comment"))
+        self.assertIsNone(parse_filter_line("# comment"))
+        self.assertIsNone(parse_filter_line("[Adblock Plus 2.0]"))
+        self.assertIsNone(parse_filter_line("|https://example.com/ad.js"))
+        self.assertIsNone(parse_filter_line("example.com##.banner"))
+        self.assertIsNone(parse_filter_line("/ad[0-9]+/"))
+
+    def test_suffix_and_allow_priority(self):
+        rs = RuleSet()
+        self.assertTrue(rs.add_rule("ads.example.com", False, "测试"))
+        self.assertEqual(rs.match("ads.example.com").action, "block")
+        self.assertEqual(rs.match("a.b.ads.example.com").action, "block")
+        self.assertEqual(rs.match("ADS.EXAMPLE.COM.").action, "block")
+        self.assertEqual(rs.match("example.com").action, "none")
+        self.assertEqual(rs.match("notads.example.com").action, "none")
+
+        rs.add_rule("ok.ads.example.com", True, "测试")
+        self.assertEqual(rs.match("ok.ads.example.com").action, "allow")
+        self.assertEqual(rs.match("sub.ok.ads.example.com").action, "allow")
+        self.assertEqual(rs.match("ads.example.com").action, "block")
+
+    def test_wildcard(self):
+        rs = RuleSet()
+        rs.add_rule("*.tracker.net", False, "测试")
+        self.assertEqual(rs.match("a.tracker.net").action, "block")
+        self.assertEqual(rs.match("a.b.tracker.net").action, "block")
+        self.assertEqual(rs.match("tracker.net").action, "none")
+
+    def test_load_dir_and_user_rule(self):
+        rs = load_rules_from_dir(config.rules_dir())
+        self.assertEqual(rs.match("pos.baidu.com").action, "block")
+        self.assertEqual(rs.match("sub.pos.baidu.com").action, "block")
+        self.assertEqual(rs.match("www.baidu.com").action, "none")
+        before = rs.total_rules()
+        append_user_rule(config.rules_dir(), "new-ad.example.net", allow=False)
+        append_user_rule(config.rules_dir(), "ok.example.net", allow=True)
+        rs2 = load_rules_from_dir(config.rules_dir())
+        self.assertEqual(rs2.total_rules(), before + 2)
+        self.assertEqual(rs2.match("new-ad.example.net").action, "block")
+        self.assertEqual(rs2.match("ok.example.net").action, "allow")
+
+
+class WeChatRuleTests(unittest.TestCase):
+    """微信专项规则：朋友圈/公众号广告素材域名要拦，正常内容域名要放行。"""
+
+    def setUp(self):
+        self.rs = load_rules_from_dir(config.rules_dir())
+
+    def test_wechat_ad_hosts_blocked(self):
+        for host in ("wxs.qq.com", "wxa.wxs.qq.com", "wximg.wxs.qq.com", "wxsmw.wxs.qq.com",
+                     "wxsnsdy.wxs.qq.com", "wxsnsdythumb.wxs.qq.com",
+                     "wxsnsad.tc.qq.com", "wxsnsdy.tc.qq.com", "wxsnsdy.video.qq.com",
+                     "wxsmsdy.video.qq.com", "vweixinthumb.tc.qq.com",
+                     "ad.weixin.qq.com", "ad.wx.com"):
+            m = self.rs.match(host)
+            self.assertEqual(m.action, "block", host)
+        # 来源应标记为「微信广告」，控制台/日志里能看出来自微信专项规则
+        self.assertEqual(self.rs.match("wxa.wxs.qq.com").source, "微信广告")
+        self.assertEqual(self.rs.match("wxa.wxs.qq.com").rule, "wxs.qq.com")
+
+    def test_wechat_content_hosts_not_blocked(self):
+        for host in ("mp.weixin.qq.com", "channels.weixin.qq.com", "res.wx.qq.com",
+                     "mmbiz.qpic.cn", "mpvideo.qpic.cn", "weixin.qq.com", "wx.qq.com"):
+            m = self.rs.match(host)
+            self.assertEqual(m.action, "none", f"{host} -> {m}")
+
+    def test_user_allow_overrides_wechat_rule(self):
+        self.rs.add_rule("safe.wxs.qq.com", True, "测试")
+        self.assertEqual(self.rs.match("safe.wxs.qq.com").action, "allow")
+        self.assertEqual(self.rs.match("wxa.wxs.qq.com").action, "block")
+
+
+class DnsTests(unittest.TestCase):
+    def test_build_query_and_parse_question(self):
+        pkt = build_query("pos.baidu.com", 1, tid=0x1234)
+        qname, qtype, qclass, qend = parse_question(pkt)
+        self.assertEqual(qname, "pos.baidu.com")
+        self.assertEqual((qtype, qclass), (1, 1))
+        self.assertEqual(qend, len(pkt))
+
+    def test_blocked_response_a(self):
+        pkt = build_query("pos.baidu.com", 1, tid=0xBEEF)
+        _q, qtype, _c, qend = parse_question(pkt)
+        resp = build_response(pkt, qend, qtype, 0, "0.0.0.0")
+        parsed = parse_response(resp)
+        self.assertEqual(parsed["id"], 0xBEEF)
+        self.assertEqual(parsed["rcode"], 0)
+        self.assertEqual(len(parsed["answers"]), 1)
+        self.assertEqual(parsed["answers"][0]["type"], "A")
+        self.assertEqual(parsed["answers"][0]["data"], "0.0.0.0")
+        # 应答里的问题区应原样回显
+        self.assertEqual(resp[12:qend], pkt[12:qend])
+
+    def test_blocked_response_aaaa(self):
+        pkt = build_query("pos.baidu.com", 28, tid=1)
+        _q, qtype, _c, qend = parse_question(pkt)
+        parsed = parse_response(build_response(pkt, qend, qtype, 0, "::"))
+        self.assertEqual(parsed["answers"][0]["type"], "AAAA")
+        self.assertEqual(parsed["answers"][0]["data"], "::")
+
+    def test_blocked_response_https_type(self):
+        pkt = build_query("pos.baidu.com", 65, tid=2)
+        _q, qtype, _c, qend = parse_question(pkt)
+        parsed = parse_response(build_response(pkt, qend, qtype, 0, "0.0.0.0"))
+        self.assertEqual(parsed["rcode"], 0)
+        self.assertEqual(parsed["answers"], [])
+
+    def test_malformed_packet_raises(self):
+        with self.assertRaises(ValueError):
+            parse_question(b"\x00" * 5)
+        with self.assertRaises(ValueError):
+            parse_question(struct.pack("!HHHHHH", 1, 0, 0, 0, 0, 0))
+
+
+class DNSProxyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_block_query_and_graceful_stop(self):
+        """起一个真实 UDP 服务（随机端口）→ 发拦截查询 → 优雅停止 → 日志已落库。"""
+        db = Path(tempfile.mkdtemp(prefix="adsentry-proxy-")) / "proxy.db"
+        store = RuleStore(config.rules_dir())
+        proxy = DNSProxy("127.0.0.1", 0, store, ["223.5.5.5"], db, upstream_timeout=0.5)
+        await proxy.start()
+        loop = asyncio.get_running_loop()
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.settimeout(3)
+            try:
+                sock.sendto(build_query("pos.baidu.com", 1), ("127.0.0.1", proxy.bound_port))
+                # 阻塞 recvfrom 放到线程里，避免卡住同线程的 DNS 事件循环
+                data, _addr = await asyncio.wait_for(loop.run_in_executor(None, sock.recvfrom, 4096), 3)
+            finally:
+                sock.close()
+            parsed = parse_response(data)
+            self.assertEqual(parsed["answers"][0]["data"], "0.0.0.0")
+            await asyncio.sleep(0.4)  # 等异步日志批量写入
+        finally:
+            await proxy.stop()
+        conn = storage.open_db(db)
+        try:
+            rows = storage.query_logs(conn, limit=10)
+        finally:
+            conn.close()
+        self.assertTrue(any(r["domain"] == "pos.baidu.com" and r["action"] == "blocked" for r in rows))
+
+
+class FeatureTests(unittest.TestCase):
+    def test_split_and_registrable(self):
+        self.assertEqual(split_domain("a.b.ad-cdn.com.cn"), ("ad-cdn", ["a", "b"], "com.cn"))
+        self.assertEqual(split_domain("ads.example.com"), ("example", ["ads"], "com"))
+        self.assertEqual(registrable_domain("a.b.ads.example.com.cn"), "example.com.cn")
+        self.assertEqual(registrable_domain("pixel.wp.com"), "wp.com")
+
+    def test_extract_features(self):
+        f = extract("analytics.tiktok.com")
+        self.assertIn("kw:analytic", f)
+        self.assertIn("depth:1", f)
+        self.assertIn("g:ana", f)
+        f2 = extract("a1b2c3d4e5f6g7.xyz")
+        self.assertIn("digits:high", f2)
+        self.assertIn("tld:xyz", f2)
+
+
+class ModelTests(unittest.TestCase):
+    def _samples(self):
+        pos = ["ad.track-demo.com", "track.ad-demo.com", "pixel.adserver-demo.net",
+               "ads.click-demo.net", "analytics.stat-demo.io", "adx.promo-demo.org"]
+        neg = ["www.baidu.com", "www.zhihu.com", "mail.qq.com", "www.google.com",
+               "github.com", "www.bilibili.com"]
+        return [(extract(d), 1) for d in pos] + [(extract(d), 0) for d in neg]
+
+    def test_train_and_predict(self):
+        model = LogisticModel.train(self._samples(), epochs=30, seed=1)
+        p_pos = model.predict(extract("track.ad-demo.com"))
+        p_neg = model.predict(extract("www.baidu.com"))
+        self.assertGreater(p_pos, 0.6)
+        self.assertLess(p_neg, 0.4)
+        self.assertGreater(p_pos, p_neg)
+
+    def test_save_load_roundtrip(self):
+        model = LogisticModel.train(self._samples(), epochs=5, seed=1)
+        path = TMP_HOME / "model-test.json"
+        model.save(path)
+        loaded = LogisticModel.load(path)
+        feats = extract("track.ad-demo.com")
+        self.assertAlmostEqual(model.predict(feats), loaded.predict(feats), places=9)
+
+
+class StorageTests(unittest.TestCase):
+    def setUp(self):
+        self.db = Path(tempfile.mkdtemp(prefix="adsentry-db-")) / "test.db"
+        self.conn = storage.open_db(self.db)
+        storage.init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+
+    def test_logs_and_summary(self):
+        now = time.time()
+        rows = [
+            {"ts": now, "domain": "pos.baidu.com", "qtype": "A", "client": "127.0.0.1",
+             "action": "blocked", "rule": "pos.baidu.com", "source": "内置规则", "latency_ms": 1.2},
+            {"ts": now, "domain": "www.baidu.com", "qtype": "A", "client": "127.0.0.1",
+             "action": "allowed", "rule": "", "source": "", "latency_ms": 30.0},
+        ]
+        storage.insert_logs(self.conn, rows)
+        s = storage.summary(self.conn, now=now)
+        self.assertEqual(s["today_total"], 2)
+        self.assertEqual(s["today_blocked"], 1)
+        self.assertEqual(s["all_total"], 2)
+        self.assertEqual(sum(h["total"] for h in s["hourly"]), 2)
+        self.assertEqual(storage.query_logs(self.conn, action="blocked")[0]["domain"], "pos.baidu.com")
+        self.assertEqual(len(storage.query_logs(self.conn, q="baidu")), 2)
+
+    def test_candidates_flow(self):
+        cid = storage.upsert_candidate(self.conn, "analytics.tiktok.com", 3, 0.9, ["理由"], now=1.0)
+        cid2 = storage.upsert_candidate(self.conn, "analytics.tiktok.com", 5, 0.95, ["新理由"], now=2.0)
+        self.assertEqual(cid, cid2)
+        row = storage.get_candidate(self.conn, cid)
+        self.assertEqual(row["status"], "pending")
+        self.assertEqual(row["hits"], 5)
+        self.assertEqual(row["reasons"], ["新理由"])
+        storage.set_candidate_status(self.conn, cid, "blocked")
+        # 已结案的候选不再被扫描结果覆盖状态
+        storage.upsert_candidate(self.conn, "analytics.tiktok.com", 6, 0.96, ["x"], now=3.0)
+        self.assertEqual(storage.get_candidate(self.conn, cid)["status"], "blocked")
+        self.assertEqual(storage.candidate_counts(self.conn)["blocked"], 1)
+        self.assertEqual(storage.list_candidates(self.conn, status="pending"), [])
+
+
+class EndToEndAnalyzeTests(unittest.TestCase):
+    """用真实规则库+常见站点训练模型，验证 AI 能把漏网的追踪域名挑出来。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.store_rules = load_rules_from_dir(config.rules_dir())
+        cls.model = analyzer.ensure_model(
+            cls.store_rules, config.rules_dir(), config.model_path(), force=True, epochs=12
+        )
+        cls.conn = storage.open_db(config.db_path())
+        storage.init_db(cls.conn)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.conn.close()
+
+    def test_analyze_finds_missed_trackers(self):
+        now = time.time()
+        rows = []
+        allowed_hosts = [
+            ("analytics.tiktok.com", 4),
+            ("pixel.wp.com", 3),
+            ("stats.wp.com", 2),
+            ("www.baidu.com", 8),
+            ("mail.qq.com", 3),
+            ("img.alicdn.com", 6),  # 正常站点的 CDN 子域，不应被误报
+            ("mp.weixin.qq.com", 5),  # 微信内容域名（公众号文章），已知正常站点，不应被误报
+        ]
+        for host, n in allowed_hosts:
+            for _ in range(n):
+                rows.append({"ts": now - 60, "domain": host, "qtype": "A", "client": "127.0.0.1",
+                             "action": "allowed", "rule": "", "source": "", "latency_ms": 20})
+        # 已被规则拦截的不应进入候选
+        rows.append({"ts": now - 60, "domain": "pos.baidu.com", "qtype": "A", "client": "127.0.0.1",
+                     "action": "blocked", "rule": "pos.baidu.com", "source": "内置规则", "latency_ms": 1})
+        storage.insert_logs(self.conn, rows)
+
+        cands = analyzer.analyze_requests(
+            self.conn,
+            self.store_rules,
+            self.model,
+            analyzer.load_known_good(config.rules_dir()),
+            hours=24,
+            threshold=0.5,
+            now=now,
+        )
+        hosts = {c["hostname"] for c in cands}
+        self.assertIn("analytics.tiktok.com", hosts)
+        self.assertIn("pixel.wp.com", hosts)
+        self.assertNotIn("www.baidu.com", hosts)
+        self.assertNotIn("img.alicdn.com", hosts)
+        self.assertNotIn("pos.baidu.com", hosts)
+        self.assertNotIn("mp.weixin.qq.com", hosts)
+        for c in cands:
+            self.assertTrue(c["reasons"])
+            self.assertGreaterEqual(c["score"], 0.5)
+
+    def test_runtime_defaults(self):
+        rt = Runtime()
+        self.assertFalse(rt.dns_running)
+        self.assertIsNone(rt.last_scan)
+
+
+if __name__ == "__main__":
+    unittest.main()

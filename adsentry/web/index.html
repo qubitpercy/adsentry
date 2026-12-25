@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>AdSentry · 本地广告过滤控制台</title>
+<style>
+:root {
+  --bg:#f2f5fb; --card:#ffffff; --ink:#182135; --muted:#6b7689; --line:#e5e9f2;
+  --brand:#3b5bfd; --red:#e5484d; --green:#1a9d5a;
+}
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--ink);
+  font:14px/1.55 -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; }
+.wrap { max-width:1280px; margin:0 auto; padding:24px 24px 40px; }
+
+header.top { display:flex; justify-content:space-between; align-items:center; margin-bottom:20px; gap:16px; flex-wrap:wrap; }
+.brand { display:flex; gap:12px; align-items:center; }
+.logo { width:44px; height:44px; border-radius:14px; background:linear-gradient(135deg,#3b5bfd,#7c5cff); color:#fff;
+  display:flex; align-items:center; justify-content:center; font-size:22px; box-shadow:0 6px 18px rgba(59,91,253,.35); }
+h1 { margin:0; font-size:20px; letter-spacing:.2px; }
+.sub { margin:2px 0 0; color:var(--muted); font-size:12px; }
+.status { display:flex; align-items:center; gap:8px; background:#fff; border:1px solid var(--line);
+  padding:8px 14px; border-radius:999px; font-size:13px; box-shadow:0 2px 10px rgba(24,33,53,.04); max-width:100%; }
+.dot { width:8px; height:8px; border-radius:50%; background:#b8c0d0; flex:0 0 auto; }
+.dot.on { background:var(--green); box-shadow:0 0 0 4px rgba(26,157,90,.15); }
+.dot.off { background:var(--red); box-shadow:0 0 0 4px rgba(229,72,77,.12); }
+
+.stats { display:grid; grid-template-columns:repeat(5, 1fr); gap:14px; margin-bottom:16px; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:16px 18px;
+  box-shadow:0 2px 12px rgba(24,33,53,.04); min-width:0; }
+.card .label { color:var(--muted); font-size:12px; }
+.card .value { font-size:28px; font-weight:700; margin-top:4px; font-variant-numeric:tabular-nums; letter-spacing:-.5px; }
+.card .hint { color:var(--muted); font-size:12px; margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.card.accent { background:linear-gradient(135deg,#3b5bfd,#6a5cff); border:0; color:#fff; box-shadow:0 10px 24px rgba(59,91,253,.28); }
+.card.accent .label, .card.accent .hint { color:rgba(255,255,255,.82); }
+
+.panel { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:16px 18px;
+  box-shadow:0 2px 12px rgba(24,33,53,.04); min-width:0; }
+.panel-head { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:10px; flex-wrap:wrap; }
+.panel-head h2 { margin:0; font-size:15px; }
+.legend { color:var(--muted); font-size:12px; display:flex; align-items:center; gap:6px; }
+.lg { width:10px; height:10px; border-radius:3px; display:inline-block; margin-left:8px; }
+.lg.blocked { background:#3b5bfd; } .lg.total { background:#e8ecf7; }
+
+.chart { height:130px; display:flex; align-items:flex-end; gap:3px; padding-top:6px; }
+.chart .col { position:relative; flex:1; height:100%; min-width:0; }
+.chart .bar.total { position:absolute; left:0; right:0; bottom:0; background:#e8ecf7; border-radius:3px 3px 0 0; min-height:1px; }
+.chart .bar.blocked { position:absolute; left:0; right:0; bottom:0; background:linear-gradient(180deg,#5c7cfa,#3b5bfd); border-radius:3px 3px 0 0; }
+.chart-axis { display:flex; justify-content:space-between; color:var(--muted); font-size:11px; margin-top:6px; padding:0 2px; }
+
+.grid { display:grid; grid-template-columns:minmax(0, 1.55fr) minmax(0, 1fr); gap:16px; margin-top:16px; align-items:start; }
+@media (max-width: 980px) {
+  .grid { grid-template-columns:1fr; }
+  .stats { grid-template-columns:repeat(2, 1fr); }
+}
+
+.tools { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.seg { border:1px solid var(--line); background:#fff; border-radius:999px; padding:3px 10px; font-size:12px; color:var(--muted); cursor:pointer; }
+.seg.active { background:#eef2ff; border-color:#c7d2fe; color:var(--brand); font-weight:600; }
+#log-search { border:1px solid var(--line); border-radius:999px; padding:4px 12px; font-size:12px; outline:none; width:130px; }
+#log-search:focus { border-color:#c7d2fe; }
+.table-wrap { max-height:560px; overflow:auto; border:1px solid var(--line); border-radius:10px; }
+table { width:100%; border-collapse:collapse; font-size:12.5px; }
+th { position:sticky; top:0; background:#f7f9fd; color:var(--muted); font-weight:500; text-align:left;
+  padding:8px 10px; border-bottom:1px solid var(--line); z-index:1; white-space:nowrap; }
+td { padding:7px 10px; border-bottom:1px solid #f0f2f8; vertical-align:middle; }
+tr:last-child td { border-bottom:0; }
+td.domain { max-width:240px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+  font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px; }
+td.time { color:var(--muted); white-space:nowrap; font-variant-numeric:tabular-nums; }
+.qtype { color:var(--muted); font-size:11px; background:#f3f5fa; border-radius:4px; padding:1px 5px; }
+.badge { display:inline-block; border-radius:999px; padding:1px 8px; font-size:11.5px; font-weight:600; white-space:nowrap; }
+.badge.red { color:#b42318; background:#fee4e2; }
+.badge.green { color:#067647; background:#dcfae6; }
+.badge.gray { color:#475467; background:#eef0f4; }
+.rule { font-family:ui-monospace, Menlo, monospace; font-size:11.5px; }
+.src { color:var(--muted); font-size:11px; margin-left:6px; }
+.muted { color:#aab2c0; }
+.empty { text-align:center; color:var(--muted); padding:28px 10px; }
+
+.tip { color:var(--muted); font-size:12px; margin:0 0 12px; }
+.cand-list { display:flex; flex-direction:column; gap:10px; max-height:560px; overflow:auto; padding-right:2px; }
+.cand { border:1px solid var(--line); border-radius:12px; padding:12px; background:#fbfcff; }
+.cand-top { display:flex; gap:10px; align-items:center; }
+.score { flex:0 0 auto; width:46px; height:46px; border-radius:12px; display:flex; flex-direction:column;
+  align-items:center; justify-content:center; font-weight:700; font-size:15px; color:#fff; line-height:1.1; font-variant-numeric:tabular-nums; }
+.score small { font-size:9px; font-weight:500; opacity:.85; }
+.score.high { background:linear-gradient(135deg,#f04438,#d92d20); }
+.score.mid { background:linear-gradient(135deg,#f79009,#dc6803); }
+.score.low { background:linear-gradient(135deg,#667085,#475467); }
+.cand-main { flex:1; min-width:0; }
+.cand-host { font-family:ui-monospace, Menlo, monospace; font-size:13px; font-weight:600;
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.cand-meta { color:var(--muted); font-size:11.5px; }
+.cand-actions { display:flex; gap:6px; flex:0 0 auto; }
+.btn { border-radius:8px; padding:5px 10px; font-size:12px; cursor:pointer; border:1px solid transparent; white-space:nowrap; }
+.btn.block { background:var(--brand); color:#fff; }
+.btn.block:hover { background:#2f4be0; }
+.btn.dismiss { background:#fff; border-color:var(--line); color:var(--muted); }
+.btn.dismiss:hover { color:var(--ink); border-color:#cbd2e1; }
+.btn:disabled { opacity:.5; cursor:default; }
+.chips { display:flex; flex-wrap:wrap; gap:5px; margin-top:9px; }
+.chip { font-size:11px; color:#3f4a5f; background:#eef1f8; border-radius:6px; padding:2px 7px; }
+.empty-box { text-align:center; color:var(--muted); padding:36px 12px; border:1px dashed var(--line); border-radius:12px; font-size:12.5px; }
+.primary { background:var(--brand); color:#fff; border:0; border-radius:8px; padding:6px 12px; font-size:12.5px; cursor:pointer; }
+.primary:hover { background:#2f4be0; }
+.primary:disabled { opacity:.5; cursor:default; }
+
+footer { display:flex; justify-content:space-between; color:var(--muted); font-size:11.5px; margin-top:18px; gap:10px; flex-wrap:wrap; }
+.toast { position:fixed; left:50%; bottom:28px; transform:translate(-50%, 20px); background:#1d2939; color:#fff;
+  padding:9px 16px; border-radius:10px; font-size:13px; opacity:0; pointer-events:none;
+  transition:all .25s ease; box-shadow:0 8px 24px rgba(0,0,0,.2); z-index:10; max-width:80vw; }
+.toast.show { opacity:1; transform:translate(-50%, 0); }
+.toast.error { background:#b42318; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div class="brand">
+      <div class="logo">🛡</div>
+      <div>
+        <h1>AdSentry</h1>
+        <p class="sub">本地 DNS 广告过滤 · AI 漏网请求分析</p>
+      </div>
+    </div>
+    <div class="status"><span class="dot" id="status-dot"></span><span id="status-text">连接中…</span></div>
+  </header>
+
+  <section class="stats">
+    <div class="card"><div class="label">今日拦截</div><div class="value" id="s-blocked">–</div><div class="hint" id="s-total">今日查询 –</div></div>
+    <div class="card"><div class="label">今日拦截率</div><div class="value" id="s-rate">–</div><div class="hint">拦截数 / 查询数</div></div>
+    <div class="card"><div class="label">累计拦截</div><div class="value" id="s-all">–</div><div class="hint" id="s-all-total">累计查询 –</div></div>
+    <div class="card"><div class="label">过滤规则</div><div class="value" id="s-rules">–</div><div class="hint" id="s-rules-hint">–</div></div>
+    <div class="card accent"><div class="label">AI 待复核</div><div class="value" id="s-pending">–</div><div class="hint" id="s-scan">尚未扫描</div></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head"><h2>今日请求分布（按小时）</h2><span class="legend"><i class="lg total"></i>全部<i class="lg blocked"></i>拦截</span></div>
+    <div class="chart" id="chart"></div>
+    <div class="chart-axis" id="chart-axis"></div>
+  </section>
+
+  <div class="grid">
+    <section class="panel logs">
+      <div class="panel-head">
+        <h2>请求日志</h2>
+        <div class="tools">
+          <button class="seg active" data-filter="all">全部</button>
+          <button class="seg" data-filter="blocked">已拦截</button>
+          <button class="seg" data-filter="allowed">已放行</button>
+          <input id="log-search" type="search" placeholder="搜索域名…" />
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>时间</th><th>域名</th><th>类型</th><th>结果</th><th>命中规则</th></tr></thead>
+          <tbody id="log-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel ai">
+      <div class="panel-head">
+        <h2>AI 可疑候选</h2>
+        <button id="btn-scan" class="primary">立即扫描</button>
+      </div>
+      <p class="tip">这些域名已被放行，但日志特征（命名、关键词、随机度等）更像广告/追踪。模型只给建议，拦不拦由你决定。</p>
+      <div id="cand-list" class="cand-list"></div>
+    </section>
+  </div>
+
+  <footer>
+    <span>数据全部留在本机 · 模型：本地逻辑回归（字符 n-gram + 结构特征）</span>
+    <span id="foot-model"></span>
+  </footer>
+</div>
+<div id="toast" class="toast"></div>
+
+<script>
+(function () {
+  'use strict';
+  var $ = function (id) { return document.getElementById(id); };
+  var logFilter = 'all';
+  var logQuery = '';
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c];
+    });
+  }
+  function pad(n) { return String(n).padStart(2, '0'); }
+  function fmtTime(ts) {
+    var d = new Date(ts * 1000);
+    return pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  }
+  function fmtClock(ts) {
+    var d = new Date(ts * 1000);
+    return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  }
+
+  var toastTimer = null;
+  function toast(msg, isError) {
+    var el = $('toast');
+    el.textContent = msg;
+    el.className = 'toast show' + (isError ? ' error' : '');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.className = 'toast'; }, 2600);
+  }
+
+  async function api(path, opts) {
+    var r = await fetch(path, opts);
+    var data = {};
+    try { data = await r.json(); } catch (e) {}
+    if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+    return data;
+  }
+
+  function renderStatus(st) {
+    var dot = $('status-dot'), text = $('status-text');
+    if (st.dns_running) {
+      dot.className = 'dot on';
+      text.textContent = 'DNS 守护中 · ' + st.dns_host + ':' + st.dns_port + ' → ' + ((st.upstreams || []).join(', ') || '-');
+    } else {
+      dot.className = 'dot off';
+      text.textContent = 'DNS 服务未启动（仅查看）';
+    }
+    $('s-rules').textContent = st.rules_total;
+    var src = st.rules_by_source || {};
+    $('s-rules-hint').textContent = Object.keys(src).map(function (k) { return k + ' ' + src[k]; }).join(' · ') || '暂无规则';
+    $('s-scan').textContent = st.last_scan ? ('上次扫描 ' + fmtClock(st.last_scan)) : '尚未扫描';
+    var m = st.model || {}, mt = m.metrics || {};
+    $('foot-model').textContent = m.trained_at
+      ? ('模型训练于 ' + new Date(m.trained_at * 1000).toLocaleString('zh-CN', {hour12: false})
+         + (mt.accuracy != null ? ' · 验证准确率 ' + (mt.accuracy * 100).toFixed(1) + '%' : '')
+         + ' · 阈值 ' + st.threshold)
+      : '';
+  }
+
+  function renderChart(hourly) {
+    var max = 1;
+    hourly.forEach(function (h) { if (h.total > max) max = h.total; });
+    var chart = $('chart');
+    chart.innerHTML = '';
+    hourly.forEach(function (h) {
+      var col = document.createElement('div');
+      col.className = 'col';
+      col.title = pad(h.hour) + ':00 · 查询 ' + h.total + ' · 拦截 ' + h.blocked;
+      var total = document.createElement('div');
+      total.className = 'bar total';
+      total.style.height = Math.max(1, h.total / max * 100) + '%';
+      var blk = document.createElement('div');
+      blk.className = 'bar blocked';
+      blk.style.height = (h.total ? h.blocked / max * 100 : 0) + '%';
+      col.appendChild(total);
+      col.appendChild(blk);
+      chart.appendChild(col);
+    });
+    $('chart-axis').innerHTML = [0, 6, 12, 18, 23].map(function (h) { return '<span>' + h + ':00</span>'; }).join('');
+  }
+
+  function renderSummary(s) {
+    $('s-blocked').textContent = s.today_blocked;
+    $('s-total').textContent = '今日查询 ' + s.today_total;
+    $('s-rate').textContent = (s.today_block_rate * 100).toFixed(1) + '%';
+    $('s-all').textContent = s.all_blocked;
+    $('s-all-total').textContent = '累计查询 ' + s.all_total;
+    $('s-pending').textContent = (s.candidate_counts && s.candidate_counts.pending) || 0;
+    renderChart(s.hourly || []);
+  }
+
+  async function loadLogs() {
+    var p = new URLSearchParams({limit: '120'});
+    if (logFilter !== 'all') p.set('action', logFilter);
+    if (logQuery) p.set('q', logQuery);
+    var data = await api('/api/logs?' + p.toString());
+    var body = $('log-body');
+    if (!data.logs.length) {
+      body.innerHTML = '<tr><td colspan="5" class="empty">暂无日志。启动 DNS 服务并产生查询后，这里会实时出现记录。</td></tr>';
+      return;
+    }
+    body.innerHTML = data.logs.map(function (r) {
+      var cls = r.action === 'blocked' ? 'badge red' : (r.action === 'allowed' ? 'badge green' : 'badge gray');
+      var txt = r.action === 'blocked' ? '拦截' : (r.action === 'allowed' ? '放行' : '错误');
+      var rule = r.rule
+        ? '<span class="rule">' + esc(r.rule) + '</span><span class="src">' + esc(r.source) + '</span>'
+        : '<span class="muted">—</span>';
+      return '<tr>'
+        + '<td class="time">' + fmtTime(r.ts) + '</td>'
+        + '<td class="domain" title="' + esc(r.domain) + '">' + esc(r.domain) + '</td>'
+        + '<td><span class="qtype">' + esc(r.qtype) + '</span></td>'
+        + '<td><span class="' + cls + '">' + txt + '</span></td>'
+        + '<td>' + rule + '</td>'
+        + '</tr>';
+    }).join('');
+  }
+
+  async function loadCandidates() {
+    var data = await api('/api/candidates?status=pending');
+    var list = $('cand-list');
+    if (!data.candidates.length) {
+      list.innerHTML = '<div class="empty-box">没有待复核的候选。<br/>产生一些放行流量后点「立即扫描」，AI 会找出漏网的疑似广告/追踪域名。</div>';
+      return;
+    }
+    list.innerHTML = data.candidates.map(function (c) {
+      var lvl = c.score >= 0.8 ? 'high' : (c.score >= 0.65 ? 'mid' : 'low');
+      var chips = (c.reasons || []).map(function (r) { return '<span class="chip">' + esc(r) + '</span>'; }).join('');
+      return '<div class="cand">'
+        + '<div class="cand-top">'
+        +   '<span class="score ' + lvl + '">' + Math.round(c.score * 100) + '<small>分</small></span>'
+        +   '<div class="cand-main">'
+        +     '<div class="cand-host" title="' + esc(c.hostname) + '">' + esc(c.hostname) + '</div>'
+        +     '<div class="cand-meta">近扫描窗口内被请求 ' + c.hits + ' 次</div>'
+        +   '</div>'
+        +   '<div class="cand-actions">'
+        +     '<button class="btn block" data-id="' + c.id + '" data-act="block">加入拦截</button>'
+        +     '<button class="btn dismiss" data-id="' + c.id + '" data-act="dismiss">忽略</button>'
+        +   '</div>'
+        + '</div>'
+        + '<div class="chips">' + chips + '</div>'
+        + '</div>';
+    }).join('');
+  }
+
+  async function refreshAll() {
+    try {
+      var res = await Promise.all([api('/api/status'), api('/api/summary')]);
+      renderStatus(res[0]);
+      renderSummary(res[1]);
+      await Promise.all([loadLogs(), loadCandidates()]);
+    } catch (err) {
+      $('status-dot').className = 'dot off';
+      $('status-text').textContent = '控制台接口异常：' + err.message;
+    }
+  }
+
+  $('cand-list').addEventListener('click', async function (e) {
+    var btn = e.target.closest('button[data-act]');
+    if (!btn) return;
+    btn.disabled = true;
+    try {
+      var res = await api('/api/candidates', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({id: Number(btn.dataset.id), action: btn.dataset.act})
+      });
+      toast(res.message || '已处理');
+      await refreshAll();
+    } catch (err) {
+      toast(err.message, true);
+      btn.disabled = false;
+    }
+  });
+
+  $('btn-scan').addEventListener('click', async function () {
+    var btn = $('btn-scan');
+    btn.disabled = true;
+    btn.textContent = '扫描中…';
+    try {
+      var res = await api('/api/scan', {method: 'POST'});
+      toast('扫描完成：发现 ' + res.count + ' 个可疑候选');
+      await refreshAll();
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '立即扫描';
+    }
+  });
+
+  document.querySelectorAll('.seg').forEach(function (b) {
+    b.addEventListener('click', function () {
+      document.querySelectorAll('.seg').forEach(function (x) { x.classList.remove('active'); });
+      b.classList.add('active');
+      logFilter = b.dataset.filter;
+      loadLogs().catch(function (err) { toast(err.message, true); });
+    });
+  });
+
+  var searchTimer = null;
+  $('log-search').addEventListener('input', function (e) {
+    clearTimeout(searchTimer);
+    logQuery = e.target.value.trim();
+    searchTimer = setTimeout(function () { loadLogs().catch(function () {}); }, 300);
+  });
+
+  refreshAll();
+  setInterval(refreshAll, 5000);
+})();
+</script>
+</body>
+</html>

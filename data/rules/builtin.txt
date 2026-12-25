@@ -1,0 +1,203 @@
+# AdSentry 内置规则（原型自带的小型精选列表，约 200 条）
+# 支持：||domain^ 、裸域名、*.通配符、@@||domain^ 例外、hosts 格式；! 或 # 开头为注释
+# 想要更大更全的规则库：adsentry import <文件>
+#   例：AdGuard DNS filter / anti-AD / StevenBlack hosts 等（下载后 import 即可）
+#
+# 说明：为了让「AI 漏网分析」有东西可演示，这里刻意没有收录几个真实追踪域：
+#   app-measurement.com（Firebase Analytics）、analytics.tiktok.com、pixel.wp.com、
+#   stats.wp.com、click.mailchimp.com、ads.pinterest.com、tr.snapchat.com、track.customer.io
+
+# ---------- Google 广告与统计 ----------
+||doubleclick.net^
+||googleadservices.com^
+||googlesyndication.com^
+||google-analytics.com^
+||googletagmanager.com^
+||googletagservices.com^
+||adservice.google.com^
+||ads.google.com^
+||admob.com^
+||2mdn.net^
+||imasdk.googleapis.com^
+
+# ---------- Meta / Amazon / Yahoo 等 ----------
+||an.facebook.com^
+||amazon-adsystem.com^
+||assoc-amazon.com^
+||advertising.com^
+||yieldmanager.com^
+||flurry.com^
+
+# ---------- 程序化广告 / RTB / SSP / DMP ----------
+||adnxs.com^
+||adsrvr.org^
+||adsafeprotected.com^
+||moatads.com^
+||doubleverify.com^
+||criteo.com^
+||criteo.net^
+||taboola.com^
+||outbrain.com^
+||pubmatic.com^
+||rubiconproject.com^
+||openx.net^
+||casalemedia.com^
+||sharethrough.com^
+||smartadserver.com^
+||adform.net^
+||flashtalking.com^
+||serving-sys.com^
+||sizmek.com^
+||adroll.com^
+||revcontent.com^
+||mgid.com^
+||zemanta.com^
+||teads.tv^
+||spotxchange.com^
+||spotx.tv^
+||freewheel.tv^
+||fwmrm.net^
+||indexww.com^
+||33across.com^
+||gumgum.com^
+||districtm.io^
+||sovrn.com^
+||lijit.com^
+||yieldmo.com^
+||triplelift.com^
+||innovid.com^
+||tremorhub.com^
+||tremorvideo.com^
+||adap.tv^
+||tubemogul.com^
+||exelator.com^
+||krxd.net^
+||rlcdn.com^
+||agkn.com^
+||mathtag.com^
+||demdex.net^
+||everesttech.net^
+||omtrdc.net^
+||2o7.net^
+||bluekai.com^
+||admantx.com^
+||eyeota.net^
+||neustar.biz^
+||aggregateknowledge.com^
+||infolinks.com^
+
+# ---------- 弹窗 / 推广 / 联盟广告网络 ----------
+||propellerads.com^
+||adcash.com^
+||popads.net^
+||popcash.net^
+||exoclick.com^
+||juicyads.com^
+||trafficjunky.net^
+||adsterra.com^
+||hilltopads.net^
+||onclickads.net^
+||adf.ly^
+
+# ---------- 移动 App 广告 SDK ----------
+||adcolony.com^
+||applovin.com^
+||applovinres.com^
+||inmobi.com^
+||chartboost.com^
+||vungle.com^
+||tapjoy.com^
+||unityads.unity3d.com^
+||supersonicads.com^
+||ironsrc.com^
+||startappservice.com^
+||mopub.com^
+||pangle.io^
+||pangolin-sdk-toutiao.com^
+||pangolin-sdk-toutiao-b.com^
+||oceanengine.com^
+
+# ---------- 追踪 / 分析 / 归因 / 营销自动化 ----------
+||scorecardresearch.com^
+||quantserve.com^
+||quantcount.com^
+||comscore.com^
+||hotjar.com^
+||mixpanel.com^
+||segment.com^
+||segment.io^
+||amplitude.com^
+||heap.io^
+||heapanalytics.com^
+||fullstory.com^
+||mouseflow.com^
+||crazyegg.com^
+||histats.com^
+||statcounter.com^
+||newrelic.com^
+||nr-data.net^
+||branch.io^
+||adjust.com^
+||appsflyer.com^
+||kochava.com^
+||tapad.com^
+||hs-analytics.net^
+||hs-scripts.com^
+||hubspotlinks.com^
+||marketo.net^
+||mktoresp.com^
+||pardot.com^
+||klaviyo.com^
+||braze.com^
+||appboy.com^
+||iterable.com^
+||onesignal.com^
+||pushwoosh.com^
+||urbanairship.com^
+||clarity.ms^
+||mc.yandex.ru^
+||metrika.yandex.ru^
+||an.yandex.ru^
+||yandexadexchange.net^
+||top-fwz1.mail.ru^
+||gemius.pl^
+
+# ---------- 国内广告联盟与统计 SDK ----------
+||pos.baidu.com^
+||cpro.baidu.com^
+||cpro.baidustatic.com^
+||cbjs.baidu.com^
+||eclick.baidu.com^
+||e.baidu.com^
+||hm.baidu.com^
+||mobads.baidu.com^
+||ads.jd.com^
+||gdt.qq.com^
+||e.qq.com^
+||pgdt.ugdtimg.com^
+||adsview.qq.com^
+||ads.weibo.com^
+||tanx.com^
+||alimama.cn^
+||mmstat.com^
+||atanx.alicdn.com^
+||ad.xiaomi.com^
+||umeng.com^
+||umengcloud.com^
+||umeng.co^
+||cnzz.com^
+||51.la^
+||talkingdata.com^
+||talkingdata.net^
+||sensorsdata.cn^
+||growingio.com^
+||analysysdata.com^
+||ads.toutiao.com^
+||ad.toutiao.com^
+||log.snssdk.com^
+
+# ---------- hosts 格式示例（与上面写法可混用）----------
+0.0.0.0 pagead2.googlesyndication.com
+0.0.0.0 securepubads.g.doubleclick.net
+0.0.0.0 stats.g.doubleclick.net
+127.0.0.1 ads.yahoo.com
