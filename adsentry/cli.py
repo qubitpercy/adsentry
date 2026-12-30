@@ -173,11 +173,17 @@ async def _scan_loop(args, store: RuleStore, runtime: Runtime) -> None:
             runtime.last_scan = time.time()
             runtime.last_scan_source = "auto"
             runtime.last_candidates = len(cands)
+            auto_blocked = [c["hostname"] for c in cands if c.get("auto_blocked")]
+            if auto_blocked:
+                store.reload()
             stamp = datetime.now().strftime("%H:%M:%S")
             if cands:
                 top = cands[0]
-                print(f"[AI] {stamp} 扫描最近 {args.hours}h 日志：{len(cands)} 个可疑候选，"
+                auto_txt = f"，自动拦截 {len(auto_blocked)} 个" if auto_blocked else ""
+                print(f"[AI] {stamp} 扫描最近 {args.hours}h 日志：{len(cands)} 个可疑候选{auto_txt}，"
                       f"最高分 {top['hostname']} ({top['score']:.2f})", flush=True)
+                if auto_blocked:
+                    print(f"[AI] {stamp} 已自动写入拦截规则：{', '.join(auto_blocked)}", flush=True)
             else:
                 print(f"[AI] {stamp} 扫描最近 {args.hours}h 日志：没有新的可疑候选", flush=True)
         except asyncio.CancelledError:
@@ -310,6 +316,32 @@ def cmd_filter(args) -> None:
     else:
         print("[✓] 广告过滤：关闭 —— 所有域名直接转发上游，不再拦截（日志来源标记「过滤关闭」，今日拦截数不再增长）")
     print("    控制台右上角有同一个开关；运行中的 DNS 服务下一条查询立即按新状态处理，不用重启。")
+
+
+def cmd_autoblock(args) -> None:
+    """AI 自动拦截开关：高分候选自动写入 user_block.txt。"""
+    threshold_arg = getattr(args, "threshold", None)
+    if threshold_arg is not None and not (0.0 < threshold_arg <= 1.0):
+        print("[✗] 阈值必须在 0 到 1 之间，例如 0.95")
+        sys.exit(1)
+    conn = _open()
+    try:
+        if args.state == "on":
+            storage.set_auto_block_enabled(conn, True)
+        elif args.state == "off":
+            storage.set_auto_block_enabled(conn, False)
+        if threshold_arg is not None:
+            storage.set_auto_block_threshold(conn, threshold_arg)
+        enabled = storage.auto_block_enabled(conn)
+        threshold = storage.auto_block_threshold(conn, config.DEFAULT_AUTO_BLOCK_THRESHOLD)
+    finally:
+        conn.close()
+    if enabled:
+        print(f"[✓] AI 自动拦截：开启 —— 扫描候选分数 ≥ {threshold:.2f} 时自动写入用户拦截规则并立即生效")
+        print("    其余分数较低的候选仍会在控制台等待你手动复核。")
+    else:
+        print(f"[✓] AI 自动拦截：关闭 —— 候选只提示、不自动拦截（当前阈值 {threshold:.2f}，开启后可修改）")
+    print("    控制台「AI 可疑候选」面板右上角有同一个开关。")
 
 
 # ---------------------------------------------------------------- wechat
@@ -575,6 +607,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("state", nargs="?", default="status", choices=["on", "off", "status"],
                    help="on 开启过滤 / off 关闭过滤 / status 查看（默认）")
     p.set_defaults(func=cmd_filter)
+
+    p = sub.add_parser("autoblock", help="AI 自动拦截开关：高分候选自动加入拦截规则")
+    p.add_argument("state", nargs="?", default="status", choices=["on", "off", "status"],
+                   help="on 开启自动拦截 / off 关闭 / status 查看（默认）")
+    p.add_argument("--threshold", type=float, default=None,
+                   help=f"自动拦截阈值 0~1（默认 {config.DEFAULT_AUTO_BLOCK_THRESHOLD}）")
+    p.set_defaults(func=cmd_autoblock)
 
     p = sub.add_parser("wechat", help="微信朋友圈 / 公众号广告防护自检（看广告域名是否拦住、内容域名是否放行）")
     p.set_defaults(func=cmd_wechat)

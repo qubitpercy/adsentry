@@ -162,6 +162,16 @@ class FilterSwitchTests(unittest.TestCase):
             conn2.close()
         self.assertTrue(storage.filter_enabled(self.conn))
 
+    def test_auto_block_settings_defaults(self):
+        self.assertTrue(storage.auto_block_enabled(self.conn))
+        self.assertAlmostEqual(storage.auto_block_threshold(self.conn, 0.95), 0.95)
+        storage.set_auto_block_enabled(self.conn, False)
+        storage.set_auto_block_threshold(self.conn, 0.8)
+        self.assertFalse(storage.auto_block_enabled(self.conn))
+        self.assertAlmostEqual(storage.auto_block_threshold(self.conn, 0.95), 0.8)
+        storage.set_setting(self.conn, storage.AUTO_BLOCK_THRESHOLD_KEY, "not-a-number")
+        self.assertAlmostEqual(storage.auto_block_threshold(self.conn, 0.95), 0.95)
+
 
 class WebFilterApiTests(unittest.TestCase):
     """控制台 API：/api/status 带开关状态，POST /api/filter 切换。"""
@@ -236,6 +246,7 @@ class WebManualRuleApiTests(unittest.TestCase):
 
         self.tmp_home = Path(tempfile.mkdtemp(prefix="adsentry-manual-"))
         shutil.copytree(ROOT / "data" / "rules", self.tmp_home / "rules")
+        shutil.copyfile(ROOT / "data" / "model.json", self.tmp_home / "model.json")
         # 用干净的模板，避免受真实用户规则影响
         (self.tmp_home / "rules" / "user_block.txt").write_text("# 用户拦截规则\n", encoding="utf-8")
         (self.tmp_home / "rules" / "user_allow.txt").write_text("# 用户放行规则\n", encoding="utf-8")
@@ -250,7 +261,7 @@ class WebManualRuleApiTests(unittest.TestCase):
             "db_path": config.db_path(),
             "rule_store": RuleStore(config.rules_dir()),
             "runtime": Runtime(),
-            "model_path": self.tmp_home / "no-such-model.json",
+            "model_path": self.tmp_home / "model.json",
             "threshold": 0.55,
             "scan_hours": 24,
             "scan_lock": threading.Lock(),
@@ -352,6 +363,149 @@ class WebManualRuleApiTests(unittest.TestCase):
         self.assertEqual(status, 200, res)
         self.assertEqual(res["domain"], "bare.manual.example.org")
         self.assertEqual(self.ctx["rule_store"].rules.match("bare.manual.example.org").action, "block")
+
+    def _allow(self, domain):
+        conn = storage.open_db(self.ctx["db_path"])
+        try:
+            storage.insert_logs(conn, [{
+                "ts": time.time(), "domain": domain, "qtype": "A", "client": "127.0.0.1",
+                "action": "allowed", "rule": "", "source": "", "latency_ms": 1.0,
+            }])
+        finally:
+            conn.close()
+
+    def test_auto_block_toggle_and_scan(self):
+        import json
+        import urllib.request
+
+        st = self._status()
+        self.assertTrue(st["auto_block_enabled"])
+        self.assertAlmostEqual(st["auto_block_threshold"], 0.95)
+
+        self._allow("analytics.tiktok.com")
+        status, res = self._post("/api/scan", {})
+        self.assertEqual(status, 200, res)
+        self.assertEqual(res["auto_blocked"], ["analytics.tiktok.com"])
+        self.assertEqual(res["auto_blocked_count"], 1)
+        self.assertEqual(self.ctx["rule_store"].rules.match("analytics.tiktok.com").action, "block")
+        self.assertIn("||analytics.tiktok.com^", (config.rules_dir() / "user_block.txt").read_text(encoding="utf-8"))
+        with urllib.request.urlopen(self.base + "/api/candidates?status=blocked") as r:
+            blocked = json.loads(r.read().decode("utf-8"))["candidates"]
+        self.assertIn("analytics.tiktok.com", [c["hostname"] for c in blocked])
+
+        # 关闭自动拦截后，新候选只提示不写规则
+        status, res = self._post("/api/auto-block", {"enabled": False})
+        self.assertEqual(status, 200, res)
+        self.assertFalse(res["auto_block_enabled"])
+        self.assertFalse(self._status()["auto_block_enabled"])
+
+        self._allow("app-measurement.com")
+        status, res = self._post("/api/scan", {})
+        self.assertEqual(status, 200, res)
+        self.assertEqual(res["auto_blocked_count"], 0)
+        self.assertNotIn("app-measurement.com", (config.rules_dir() / "user_block.txt").read_text(encoding="utf-8"))
+        with urllib.request.urlopen(self.base + "/api/candidates?status=pending") as r:
+            pending = json.loads(r.read().decode("utf-8"))["candidates"]
+        self.assertIn("app-measurement.com", [c["hostname"] for c in pending])
+
+        # 阈值校验与设置
+        status, res = self._post("/api/auto-block", {"enabled": True, "threshold": 2})
+        self.assertEqual(status, 400)
+        status, res = self._post("/api/auto-block", {"enabled": True, "threshold": 0.9})
+        self.assertEqual(status, 200, res)
+        self.assertTrue(res["auto_block_enabled"])
+        self.assertAlmostEqual(res["auto_block_threshold"], 0.9)
+
+
+class AutoBlockRunScanTests(unittest.TestCase):
+    """run_scan 级测试：高分自动写入并标记 blocked，低分保持 pending；关闭开关后只提示。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="adsentry-autoscan-"))
+        shutil.copytree(ROOT / "data" / "rules", self.tmp / "rules")
+        shutil.copyfile(ROOT / "data" / "model.json", self.tmp / "model.json")
+        (self.tmp / "rules" / "user_block.txt").write_text("# 用户拦截规则\n", encoding="utf-8")
+        (self.tmp / "rules" / "user_allow.txt").write_text("# 用户放行规则\n", encoding="utf-8")
+        self.old_home = os.environ.get("ADSENTRY_HOME")
+        os.environ["ADSENTRY_HOME"] = str(self.tmp)
+        self.addCleanup(self._restore)
+        self.db = self.tmp / "adsentry.db"
+        conn = storage.open_db(self.db)
+        storage.init_db(conn)
+        conn.close()
+        self.store = RuleStore(config.rules_dir())
+
+    def _restore(self):
+        if self.old_home is None:
+            os.environ.pop("ADSENTRY_HOME", None)
+        else:
+            os.environ["ADSENTRY_HOME"] = self.old_home
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _allow(self, domain):
+        conn = storage.open_db(self.db)
+        try:
+            storage.insert_logs(conn, [{
+                "ts": time.time(), "domain": domain, "qtype": "A", "client": "127.0.0.1",
+                "action": "allowed", "rule": "", "source": "", "latency_ms": 1.0,
+            }])
+        finally:
+            conn.close()
+
+    def _scan(self):
+        return analyzer.run_scan(
+            self.db, self.store.rules, self.tmp / "model.json", config.rules_dir(),
+            hours=24, threshold=0.55, top=25,
+        )
+
+    def test_high_score_auto_blocked_low_score_pending(self):
+        self._allow("analytics.tiktok.com")
+        self._allow("smartpop.example.com")
+        cands = self._scan()
+        by_host = {c["hostname"]: c for c in cands}
+        self.assertIn("analytics.tiktok.com", by_host)
+        self.assertTrue(by_host["analytics.tiktok.com"].get("auto_blocked"))
+        self.assertIn("smartpop.example.com", by_host)
+        self.assertFalse(by_host["smartpop.example.com"].get("auto_blocked"))
+
+        block_file = (config.rules_dir() / "user_block.txt").read_text(encoding="utf-8")
+        self.assertIn("||analytics.tiktok.com^", block_file)
+        self.assertNotIn("smartpop.example.com", block_file)
+
+        self.store.reload()
+        self.assertEqual(self.store.rules.match("analytics.tiktok.com").action, "block")
+        self.assertEqual(self.store.rules.match("smartpop.example.com").action, "none")
+
+        conn = storage.open_db(self.db)
+        try:
+            status = {r["hostname"]: r["status"] for r in conn.execute("SELECT hostname, status FROM candidates")}
+        finally:
+            conn.close()
+        self.assertEqual(status["analytics.tiktok.com"], "blocked")
+        self.assertEqual(status["smartpop.example.com"], "pending")
+
+    def test_auto_block_disabled_keeps_pending(self):
+        conn = storage.open_db(self.db)
+        try:
+            storage.set_auto_block_enabled(conn, False)
+        finally:
+            conn.close()
+        self._allow("app-measurement.com")
+        cands = self._scan()
+        self.assertTrue(any(c["hostname"] == "app-measurement.com" for c in cands))
+        self.assertFalse(any(c.get("auto_blocked") for c in cands))
+        self.assertNotIn("app-measurement.com", (config.rules_dir() / "user_block.txt").read_text(encoding="utf-8"))
+
+    def test_custom_threshold(self):
+        conn = storage.open_db(self.db)
+        try:
+            storage.set_auto_block_threshold(conn, 0.70)
+        finally:
+            conn.close()
+        self._allow("smartpop.example.com")
+        cands = self._scan()
+        self.assertTrue(cands[0].get("auto_blocked"))
+        self.assertIn("smartpop.example.com", (config.rules_dir() / "user_block.txt").read_text(encoding="utf-8"))
 
 
 class DnsTests(unittest.TestCase):

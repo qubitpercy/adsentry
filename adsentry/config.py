@@ -17,6 +17,7 @@ DEFAULT_DNS_PORT = 5300          # 非特权端口，方便直接试跑（5353 �
 DEFAULT_UI_PORT = 8787
 DEFAULT_UPSTREAMS: Tuple[str, ...] = ("223.5.5.5", "119.29.29.29", "8.8.8.8")
 DEFAULT_THRESHOLD = 0.55         # AI 候选判定阈值
+DEFAULT_AUTO_BLOCK_THRESHOLD = 0.95  # AI 自动拦截阈值（分数 >= 该值自动写入拦截规则）
 DEFAULT_SCAN_HOURS = 24
 
 

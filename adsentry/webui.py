@@ -7,6 +7,7 @@ API：
   GET  /api/logs         最近日志（?limit=&action=&q=）
   GET  /api/candidates   AI 候选（?status=pending|blocked|dismissed|all）
   POST /api/filter       {"enabled": true|false} 开关广告过滤（立即生效）
+  POST /api/auto-block   {"enabled": true|false, "threshold": 0.95} 开关 AI 自动拦截（可选改阈值）
   POST /api/rules        {"url": "https://ad.example.com/path"} 手动添加拦截网址（提取域名，立即生效）
   POST /api/candidates   {"id": 1, "action": "block" | "dismiss"}
   POST /api/scan         立即用 AI 扫描一次日志
@@ -79,6 +80,8 @@ def make_handler(ctx: Dict):
             conn = self._conn()
             try:
                 filter_on = storage.filter_enabled(conn)
+                auto_block_on = storage.auto_block_enabled(conn)
+                auto_block_threshold = storage.auto_block_threshold(conn, config.DEFAULT_AUTO_BLOCK_THRESHOLD)
             finally:
                 conn.close()
             return {
@@ -87,6 +90,8 @@ def make_handler(ctx: Dict):
                 "dns_port": getattr(runtime, "dns_port", 0),
                 "upstreams": list(getattr(runtime, "upstreams", ()) or ()),
                 "filter_enabled": bool(filter_on),
+                "auto_block_enabled": bool(auto_block_on),
+                "auto_block_threshold": auto_block_threshold,
                 "rules_total": ruleset.total_rules(),
                 "rules_by_source": dict(ruleset.counts),
                 "model": model_meta,
@@ -160,6 +165,8 @@ def make_handler(ctx: Dict):
             try:
                 if parsed.path == "/api/filter":
                     return self._set_filter(body)
+                if parsed.path == "/api/auto-block":
+                    return self._set_auto_block(body)
                 if parsed.path == "/api/rules":
                     return self._add_rule(body)
                 if parsed.path == "/api/candidates":
@@ -189,6 +196,43 @@ def make_handler(ctx: Dict):
                 "filter_enabled": enabled,
                 "message": "广告过滤已开启：命中规则的域名恢复拦截" if enabled
                            else "广告过滤已关闭：所有域名直接转发上游，不再拦截",
+            })
+
+        def _set_auto_block(self, body: Dict):
+            """AI 自动拦截开关：高分候选自动写入拦截规则并标记 blocked。"""
+            if not isinstance(body, dict):
+                body = {}
+            enabled = body.get("enabled")
+            if isinstance(enabled, str):
+                enabled = enabled.strip().lower() in ("1", "true", "on", "yes")
+            if enabled is None:
+                return self._send_json({"error": "缺少 enabled 字段"}, 400)
+            enabled = bool(enabled)
+            threshold = None
+            if body.get("threshold") is not None:
+                try:
+                    threshold = float(body.get("threshold"))
+                except (TypeError, ValueError):
+                    return self._send_json({"error": "threshold 必须是 0~1 之间的数字"}, 400)
+                if not (0.0 < threshold <= 1.0) or threshold != threshold:
+                    return self._send_json({"error": "threshold 必须在 0~1 之间"}, 400)
+            conn = self._conn()
+            try:
+                storage.set_auto_block_enabled(conn, enabled)
+                if threshold is not None:
+                    storage.set_auto_block_threshold(conn, threshold)
+                effective = storage.auto_block_threshold(conn, config.DEFAULT_AUTO_BLOCK_THRESHOLD)
+            finally:
+                conn.close()
+            message = (
+                f"AI 自动拦截已开启：置信度 ≥ {effective:.2f} 的候选会自动加入拦截规则"
+                if enabled else "AI 自动拦截已关闭：候选只提示，不再自动拦截"
+            )
+            return self._send_json({
+                "ok": True,
+                "auto_block_enabled": enabled,
+                "auto_block_threshold": effective,
+                "message": message,
             })
 
         def _add_rule(self, body: Dict):
@@ -278,12 +322,20 @@ def make_handler(ctx: Dict):
                     hours=ctx["scan_hours"],
                     threshold=ctx["threshold"],
                 )
+                auto_blocked = [c["hostname"] for c in cands if c.get("auto_blocked")]
+                if auto_blocked:
+                    ctx["rule_store"].reload()
                 ctx["runtime"].last_scan = time.time()
                 ctx["runtime"].last_scan_source = "manual"
                 ctx["runtime"].last_candidates = len(cands)
             finally:
                 lock.release()
-            return self._send_json({"ok": True, "count": len(cands)})
+            return self._send_json({
+                "ok": True,
+                "count": len(cands),
+                "auto_blocked": auto_blocked,
+                "auto_blocked_count": len(auto_blocked),
+            })
 
     return Handler
 

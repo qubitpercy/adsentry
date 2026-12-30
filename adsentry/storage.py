@@ -61,6 +61,8 @@ def init_db(conn: sqlite3.Connection) -> None:
 # ---------------------------------------------------------------- settings / 过滤开关
 
 FILTER_KEY = "filter_enabled"
+AUTO_BLOCK_KEY = "auto_block_enabled"
+AUTO_BLOCK_THRESHOLD_KEY = "auto_block_threshold"
 
 
 def get_setting(conn: sqlite3.Connection, key: str, default: Optional[str] = None) -> Optional[str]:
@@ -83,6 +85,33 @@ def filter_enabled(conn: sqlite3.Connection) -> bool:
 
 def set_filter_enabled(conn: sqlite3.Connection, enabled: bool) -> None:
     set_setting(conn, FILTER_KEY, "1" if enabled else "0")
+
+
+def auto_block_enabled(conn: sqlite3.Connection) -> bool:
+    """AI 自动拦截开关，默认开启。开启后扫描出的高置信候选会自动写入用户拦截规则。"""
+    return get_setting(conn, AUTO_BLOCK_KEY, "1") != "0"
+
+
+def set_auto_block_enabled(conn: sqlite3.Connection, enabled: bool) -> None:
+    set_setting(conn, AUTO_BLOCK_KEY, "1" if enabled else "0")
+
+
+def auto_block_threshold(conn: sqlite3.Connection, default: float = 0.95) -> float:
+    raw = get_setting(conn, AUTO_BLOCK_THRESHOLD_KEY, None)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if value != value:  # NaN
+        return default
+    return max(0.0, min(1.0, value))
+
+
+def set_auto_block_threshold(conn: sqlite3.Connection, threshold: float) -> None:
+    value = max(0.0, min(1.0, float(threshold)))
+    set_setting(conn, AUTO_BLOCK_THRESHOLD_KEY, f"{value:.4f}")
 
 
 # ---------------------------------------------------------------- query_log

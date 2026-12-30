@@ -7,8 +7,8 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
-from .. import storage
-from ..rules import RuleSet
+from .. import config, storage
+from ..rules import RuleSet, append_user_rule
 from .features import describe_feature, extract, registrable_domain, split_domain
 from .model import LogisticModel
 
@@ -181,6 +181,31 @@ def analyze_requests(
     return results
 
 
+def auto_block_candidates(conn, cands: List[Dict], rules_dir: Path, threshold: float) -> List[str]:
+    """把分数 >= threshold 的候选写入 user_block.txt 并标记候选为 blocked。
+
+    返回被自动拦截的 hostname 列表。调用方在 run_scan 之后需要 reload RuleStore 才能在
+    正在运行的 DNS 服务中立即生效。
+    """
+    blocked: List[str] = []
+    for c in cands:
+        try:
+            score = float(c.get("score", 0))
+        except (TypeError, ValueError):
+            continue
+        if score < threshold:
+            continue
+        host = c.get("hostname")
+        if not host:
+            continue
+        append_user_rule(rules_dir, host, allow=False)
+        if c.get("id") is not None:
+            storage.set_candidate_status(conn, int(c["id"]), "blocked")
+        c["auto_blocked"] = True
+        blocked.append(host)
+    return blocked
+
+
 def run_scan(
     db_path: Path,
     ruleset: RuleSet,
@@ -190,12 +215,19 @@ def run_scan(
     threshold: float = 0.55,
     top: int = 25,
 ) -> List[Dict]:
-    """独立入口：开连接 → 加载模型 → 扫描 → 写候选（供 DNS 定时任务 / 控制台 / CLI 共用）。"""
+    """独立入口：开连接 → 加载模型 → 扫描 → 写候选 →（若开启）自动拦截高置信候选。
+
+    供 DNS 定时任务 / 控制台 / CLI 共用；返回候选列表，自动拦截的条目带 auto_blocked=True。
+    """
     conn = storage.open_db(db_path)
     try:
         storage.init_db(conn)
         model = LogisticModel.load(model_path)
         known_good = load_known_good(rules_dir)
-        return analyze_requests(conn, ruleset, model, known_good, hours=hours, threshold=threshold, top=top)
+        cands = analyze_requests(conn, ruleset, model, known_good, hours=hours, threshold=threshold, top=top)
+        if storage.auto_block_enabled(conn):
+            auto_threshold = storage.auto_block_threshold(conn, config.DEFAULT_AUTO_BLOCK_THRESHOLD)
+            auto_block_candidates(conn, cands, rules_dir, auto_threshold)
+        return cands
     finally:
         conn.close()

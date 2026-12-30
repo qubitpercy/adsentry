@@ -80,15 +80,27 @@ cd adsentry
 - API：`POST /api/rules`，请求体 `{"url": "https://ad.example.com/banner"}`，返回 `{ok, domain, added, message}`
 - CLI 同样支持网址：`./adsentry.sh block https://ad.example.com/banner`、`./adsentry.sh allow https://ok.example.com/path`
 
+## 1.7 AI 自动拦截（高风险广告直接拦）
+
+AI 扫描除了列候选，还支持**自动拦截**：分数达到阈值的可疑域名自动写入 `data/rules/user_block.txt` 并热加载，正在运行的 DNS 服务立即生效。
+
+- **默认开启，阈值 `0.95`**：只有置信度非常高的域名（如 `analytics.tiktok.com`、`go.greentrafsa.com`、`doubleclick.net`）会被自动拦；0.55~0.95 之间的仍在控制台「AI 可疑候选」等待人工复核
+- 控制台「AI 可疑候选」标题旁有「自动拦截」开关；扫描完成后 toast 会显示「已自动拦截 N 个」
+- CLI：`./adsentry.sh autoblock on|off|status`，可加 `--threshold 0.9` 调阈值（0~1，越低越激进，误杀风险越高）
+- API：`POST /api/auto-block` `{"enabled": true, "threshold": 0.95}`；`GET /api/status` 返回 `auto_block_enabled` / `auto_block_threshold`
+- 自动拦截的候选在候选表里标记为 `blocked`；关闭开关后只提示、不写规则
+
+> 注意：AI 只看域名本身，阈值调低可能误伤正常域名；建议先用默认 0.95，观察一段时间再调整。
+
 ## 2. 它做了什么
 
 | 模块 | 说明 |
 |---|---|
 | DNS 代理（`dnsserver.py`） | UDP 监听，解析问题区 → 检查过滤总开关 → 规则匹配 → 命中则返回 `0.0.0.0`(A)/`::`(AAAA)，否则原样转发上游并回传；上游全超时返回 SERVFAIL；开关关闭时跳过规则全部转发（日志 source 记「过滤关闭」） |
 | 规则引擎（`rules.py`） | 支持 `\|\|domain^`、`@@\|\|domain^` 例外、裸域名、`*.` 通配、hosts 格式；allow 优先于 block；后缀匹配（拦 `a.com` 同时拦 `x.a.com`） |
-| 请求日志（`storage.py`） | SQLite `query_log`：时间、域名、类型、动作、命中规则、规则来源、耗时；批量异步写入；`settings` 表存过滤开关 |
+| 请求日志（`storage.py`） | SQLite `query_log`：时间、域名、类型、动作、命中规则、规则来源、耗时；批量异步写入；`settings` 表存过滤开关与 AI 自动拦截开关/阈值 |
 | AI 漏网分析（`ai/`） | 对「被放行」的日志域名打分（字符 n-gram + 广告关键词 + 结构统计 → 逻辑回归），≥ 阈值即成为候选，并附中文理由 |
-| 本地控制台（`webui.py` + `web/index.html`） | 右上角「过滤开启 / 过滤关闭」开关、手动添加过滤网址输入框、今日拦截/拦截率/累计/规则数/AI 待复核卡片、24 小时柱状图、可筛选日志、候选卡片（加入拦截 / 忽略 / 立即扫描） |
+| 本地控制台（`webui.py` + `web/index.html`） | 右上角「过滤开启 / 过滤关闭」开关、手动添加过滤网址输入框、今日拦截/拦截率/累计/规则数/AI 待复核卡片、24 小时柱状图、可筛选日志、候选卡片（加入拦截 / 忽略 / 立即扫描 / 自动拦截开关与阈值） |
 | 可选 LLM 复诊（`ai/llm.py`） | `analyze --llm` 时把候选发给任意 OpenAI 兼容接口（如本地 Ollama）做二次判断；默认关闭，纯本机分析不出机器 |
 
 内置规则是原型级的小型精选列表（179 条，含 Google/程序化广告/移动 SDK/追踪分析/国内联盟等）。
@@ -177,6 +189,7 @@ sudo scripts/unset_dns.sh
 ./adsentry.sh log [-n 30] [--action blocked|allowed|error] [--grep 关键字]
 ./adsentry.sh stats                          # 汇总：过滤开关、今日/累计、拦截率、规则数、候选数、Top 拦截
 ./adsentry.sh filter [on|off|status]         # 广告过滤总开关（写 settings 表，运行中的 DNS 服务立即生效）
+./adsentry.sh autoblock [on|off|status] [--threshold 0.95]  # AI 自动拦截开关/阈值（高分候选自动写入 user_block.txt）
 ./adsentry.sh wechat                         # 微信朋友圈 / 公众号广告自检（广告域名是否拦住、内容域名是否放行）
 ./adsentry.sh train [--epochs 15]            # 用当前规则库重训 AI 模型
 ./adsentry.sh analyze [--hours 24] [--threshold 0.55] [--top 25] [--llm] [--apply] [--json]
@@ -209,7 +222,7 @@ export ADSENTRY_LLM_MODEL=qwen2.5:7b
 
 ## 5. AI 是怎么工作的
 
-目标：**从已放行的日志里找出漏网的广告/追踪域名**（不是自动拦截，只给建议，由你复核）。
+目标：**从已放行的日志里找出漏网的广告/追踪域名**。默认给建议由你复核；分数 ≥ 0.95 的高置信候选会自动写入拦截规则（见 1.7，可在控制台/CLI 关闭）。
 
 1. **训练数据**（`ai/analyzer.py: build_dataset`）
    - 正样本：规则库里所有拦截域名 + 少量子域增强（`ad.xxx.com`、`a1b2c3.xxx.com` …），约 300 条
@@ -226,7 +239,7 @@ export ADSENTRY_LLM_MODEL=qwen2.5:7b
    - 例：`analytics.tiktok.com` 0.96 → 「命中广告/追踪特征词「analytic」；域名片段「ana」常见于已知广告域名」
    - 例：`app-measurement.com` 1.00 → 「命中广告/追踪特征词「measure」…」
 5. **用户决策**：控制台点「加入拦截」→ 写 `user_block.txt` 并热加载，立刻生效；
-   点「忽略」→ 写 `user_allow.txt`（白名单）并作为负样本参与下次训练。`analyze --apply` 可批量自动拦截（慎用）。
+   点「忽略」→ 写 `user_allow.txt`（白名单）并作为负样本参与下次训练。扫描时分数 ≥ 自动拦截阈值（默认 0.95）的候选会直接写入 `user_block.txt` 并标记 `blocked`，无需手动确认；`analyze --apply` 可批量自动拦截全部候选（慎用）。
 6. **可解释性 + 局限**：DNS 日志没有页面上下文（不知道是谁发起的请求、有没有 referer），
    模型只能靠域名本身的命名和结构判断，所以一定会有误报，才设计成“候选 + 人工确认”。
    想更准，下一步是接页面级信息（浏览器扩展 / MITM 证书）或多模态元素识别。
@@ -270,14 +283,14 @@ adsentry/
 ├── scripts/
 │   ├── set_dns.sh              # sudo：把当前网卡 DNS 指向 127.0.0.1
 │   └── unset_dns.sh            # sudo：恢复系统默认 DNS
-└── tests/test_core.py          # 28 个单测（规则/网址提取/微信专项/过滤开关/手动加规则 API/DNS 报文/真实 UDP 服务/特征/模型/存储/端到端 AI 扫描）
+└── tests/test_core.py          # 33 个单测（规则/网址提取/微信专项/过滤开关/AI 自动拦截/手动加规则 API/DNS 报文/真实 UDP 服务/特征/模型/存储/端到端 AI 扫描）
 ```
 
 ## 7. 测试
 
 ```bash
 cd adsentry
-python3 -m unittest discover -s tests -v     # 28 个用例，约 3s；使用临时目录，不碰 data/
+python3 -m unittest discover -s tests -v     # 33 个用例，约 3s；使用临时目录，不碰 data/
 ```
 
 ## 8. 与 Jinx 的差距 / 下一步路线

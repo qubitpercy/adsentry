@@ -106,6 +106,10 @@ td.time { color:var(--muted); white-space:nowrap; font-variant-numeric:tabular-n
 .empty { text-align:center; color:var(--muted); padding:28px 10px; }
 
 .tip { color:var(--muted); font-size:12px; margin:0 0 12px; }
+.ai-tools { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.auto-opt { display:flex; align-items:center; gap:5px; font-size:12px; color:var(--muted); cursor:pointer; user-select:none; }
+.auto-opt input { accent-color:var(--brand); margin:0; }
+.auto-opt.busy { opacity:.55; pointer-events:none; }
 .cand-list { display:flex; flex-direction:column; gap:10px; max-height:560px; overflow:auto; padding-right:2px; }
 .cand { border:1px solid var(--line); border-radius:12px; padding:12px; background:#fbfcff; }
 .cand-top { display:flex; gap:10px; align-items:center; }
@@ -211,9 +215,15 @@ footer { display:flex; justify-content:space-between; color:var(--muted); font-s
     <section class="panel ai">
       <div class="panel-head">
         <h2>AI 可疑候选</h2>
-        <button id="btn-scan" class="primary">立即扫描</button>
+        <div class="ai-tools">
+          <label class="auto-opt" id="auto-block-label" title="开启后，AI 扫描中置信度达到阈值的候选会自动写入拦截规则并立即生效">
+            <input type="checkbox" id="auto-block-toggle" />
+            <span>自动拦截</span>
+          </label>
+          <button id="btn-scan" class="primary">立即扫描</button>
+        </div>
       </div>
-      <p class="tip">这些域名已被放行，但日志特征（命名、关键词、随机度等）更像广告/追踪。模型只给建议，拦不拦由你决定。</p>
+      <p class="tip">已放行域名按命名/关键词/随机度打分。未开自动拦截时仅提示、由你复核；开启后置信度 ≥ <span id="auto-threshold">0.95</span> 的候选会自动加入拦截并立即生效。</p>
       <div id="cand-list" class="cand-list"></div>
     </section>
   </div>
@@ -287,6 +297,8 @@ footer { display:flex; justify-content:space-between; color:var(--muted); font-s
     var src = st.rules_by_source || {};
     $('s-rules-hint').textContent = Object.keys(src).map(function (k) { return k + ' ' + src[k]; }).join(' · ') || '暂无规则';
     $('manual-count').textContent = '当前用户拦截 ' + (src['用户拦截'] || 0) + ' 条';
+    $('auto-block-toggle').checked = st.auto_block_enabled !== false;
+    $('auto-threshold').textContent = Number(st.auto_block_threshold || 0.95).toFixed(2);
     var scanSrc = st.last_scan_source === 'auto' ? '自动' : (st.last_scan_source === 'manual' ? '手动' : '');
     var scanEvery = st.scan_interval > 0 ? ('（每 ' + Math.round(st.scan_interval / 60) + ' 分钟自动扫描）') : '';
     $('s-scan').textContent = st.last_scan
@@ -424,6 +436,26 @@ footer { display:flex; justify-content:space-between; color:var(--muted); font-s
     }
   });
 
+  $('auto-block-toggle').addEventListener('change', async function (e) {
+    var want = e.target.checked;
+    var wrap = $('auto-block-label');
+    wrap.classList.add('busy');
+    try {
+      var res = await api('/api/auto-block', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({enabled: want})
+      });
+      toast(res.message || (want ? 'AI 自动拦截已开启' : 'AI 自动拦截已关闭'));
+      await refreshAll();
+    } catch (err) {
+      e.target.checked = !want;
+      toast(err.message, true);
+    } finally {
+      wrap.classList.remove('busy');
+    }
+  });
+
   $('filter-toggle').addEventListener('change', async function (e) {
     var want = e.target.checked;
     var wrap = $('filter-switch');
@@ -468,7 +500,13 @@ footer { display:flex; justify-content:space-between; color:var(--muted); font-s
     btn.textContent = '扫描中…';
     try {
       var res = await api('/api/scan', {method: 'POST'});
-      toast('扫描完成：发现 ' + res.count + ' 个可疑候选');
+      var msg = '扫描完成：发现 ' + res.count + ' 个可疑候选';
+      if (res.auto_blocked_count) {
+        msg += '，已自动拦截 ' + res.auto_blocked_count + ' 个';
+      } else if (res.count) {
+        msg += '，请在候选列表复核';
+      }
+      toast(msg);
       await refreshAll();
     } catch (err) {
       toast(err.message, true);
