@@ -308,6 +308,28 @@ class WebManualRuleApiTests(unittest.TestCase):
         with urllib.request.urlopen(self.base + "/api/status") as r:
             return json.loads(r.read().decode("utf-8"))
 
+    def _get(self, path):
+        import json
+        import urllib.request
+
+        with urllib.request.urlopen(self.base + path) as r:
+            return r.status, json.loads(r.read().decode("utf-8"))
+
+    def _delete(self, path):
+        import json
+        import urllib.error
+        import urllib.request
+
+        req = urllib.request.Request(self.base + path, method="DELETE")
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status, json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, json.loads(e.read().decode("utf-8"))
+            finally:
+                e.close()
+
     def test_add_url_extracts_domain_and_reloads(self):
         status, res = self._post("/api/rules", {
             "url": "https://Ad.Manual-Test.Example.com:8443/banner/42?utm=1",
@@ -415,6 +437,71 @@ class WebManualRuleApiTests(unittest.TestCase):
         self.assertEqual(status, 200, res)
         self.assertTrue(res["auto_block_enabled"])
         self.assertAlmostEqual(res["auto_block_threshold"], 0.9)
+
+    def test_cosmetic_api_crud_and_validation(self):
+        status, res = self._get("/api/cosmetic")
+        self.assertEqual(status, 200)
+        self.assertEqual(res["rules"], [])
+        self.assertEqual(res["count"], 0)
+        self.assertEqual(self._status()["cosmetic_rules_total"], 0)
+
+        # 站点输入兼容完整 URL / www.，自动规范化
+        status, res = self._post("/api/cosmetic", {
+            "domain": "https://www.Jable.TV/video/123", "selector": "div.ad-banner > .inner",
+        })
+        self.assertEqual(status, 200, res)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["added"])
+        self.assertEqual(res["rule"]["domain"], "jable.tv")
+        self.assertEqual(res["rule"]["selector"], "div.ad-banner > .inner")
+        rid = res["rule"]["id"]
+
+        # 重复规则不重复写入
+        status, res2 = self._post("/api/cosmetic", {"domain": "jable.tv", "selector": "div.ad-banner > .inner"})
+        self.assertEqual(status, 200, res2)
+        self.assertFalse(res2["added"])
+        self.assertEqual(res2["rule"]["id"], rid)
+
+        # 所有站点通配 + 复杂合法选择器
+        status, res = self._post("/api/cosmetic", {"domain": "*", "selector": "iframe[id^='ad-']"})
+        self.assertEqual(status, 200, res)
+        self.assertEqual(res["rule"]["domain"], "*")
+        rid2 = res["rule"]["id"]
+
+        status, data = self._get("/api/cosmetic")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["count"], 2)
+        self.assertEqual([r["selector"] for r in data["rules"]],
+                         ["iframe[id^='ad-']", "div.ad-banner > .inner"])
+        self.assertEqual(self._status()["cosmetic_rules_total"], 2)
+
+        # 非法输入
+        for payload in (
+            {"domain": "jable.tv", "selector": ""},
+            {"domain": "jable.tv", "selector": ".ad { color:red }"},
+            {"domain": "jable.tv", "selector": ".ad; display:none"},
+            {"domain": "jable.tv", "selector": "@media screen { .ad }"},
+            {"domain": "jable.tv", "selector": "a" * 1001},
+            {"domain": "not a domain", "selector": ".ad"},
+            {"domain": "", "selector": ".ad"},
+        ):
+            status, err = self._post("/api/cosmetic", payload)
+            self.assertEqual(status, 400, payload)
+            self.assertIn("error", err)
+
+        # 删除：POST 与 DELETE 都可用
+        status, del1 = self._post("/api/cosmetic/delete", {"id": rid})
+        self.assertEqual(status, 200, del1)
+        self.assertTrue(del1["deleted"])
+        status, del2 = self._post("/api/cosmetic/delete", {"id": rid})
+        self.assertEqual(status, 200, del2)
+        self.assertFalse(del2["deleted"])
+        status, del3 = self._delete(f"/api/cosmetic?id={rid2}")
+        self.assertEqual(status, 200, del3)
+        self.assertTrue(del3["deleted"])
+        status, bad = self._post("/api/cosmetic/delete", {"id": "abc"})
+        self.assertEqual(status, 400, bad)
+        self.assertEqual(self._get("/api/cosmetic")[1]["count"], 0)
 
 
 class AutoBlockRunScanTests(unittest.TestCase):
@@ -712,6 +799,25 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(storage.get_candidate(self.conn, cid)["status"], "blocked")
         self.assertEqual(storage.candidate_counts(self.conn)["blocked"], 1)
         self.assertEqual(storage.list_candidates(self.conn, status="pending"), [])
+
+    def test_cosmetic_rules_crud(self):
+        self.assertEqual(storage.count_cosmetic_rules(self.conn), 0)
+        rule, added = storage.add_cosmetic_rule(self.conn, "jable.tv", ".ad-banner", now=100.0)
+        self.assertTrue(added)
+        self.assertEqual(rule["domain"], "jable.tv")
+        self.assertEqual(rule["selector"], ".ad-banner")
+        self.assertAlmostEqual(rule["created_at"], 100.0)
+        same, added2 = storage.add_cosmetic_rule(self.conn, "jable.tv", ".ad-banner")
+        self.assertFalse(added2)
+        self.assertEqual(same["id"], rule["id"])
+        rule2, added3 = storage.add_cosmetic_rule(self.conn, "*", "#popup > .x")
+        self.assertTrue(added3)
+        self.assertEqual(storage.count_cosmetic_rules(self.conn), 2)
+        rows = storage.list_cosmetic_rules(self.conn)
+        self.assertEqual([r["id"] for r in rows], [rule2["id"], rule["id"]])
+        self.assertTrue(storage.delete_cosmetic_rule(self.conn, rule["id"]))
+        self.assertFalse(storage.delete_cosmetic_rule(self.conn, rule["id"]))
+        self.assertEqual(storage.count_cosmetic_rules(self.conn), 1)
 
 
 class EndToEndAnalyzeTests(unittest.TestCase):

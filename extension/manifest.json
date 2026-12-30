@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "AdSentry 元素移除",
+  "version": "0.1.0",
+  "description": "配合 AdSentry：网页上一键进入元素移除模式，点选广告元素自动隐藏并同步规则。",
+  "permissions": ["storage", "activeTab", "scripting", "alarms"],
+  "host_permissions": [
+    "http://127.0.0.1:8787/*",
+    "http://localhost:8787/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "AdSentry 元素移除",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_start"
+    }
+  ],
+  "commands": {
+    "toggle-picker": {
+      "suggested_key": {
+        "default": "Alt+Shift+X"
+      },
+      "description": "进入/退出 AdSentry 元素移除模式"
+    }
+  }
+}

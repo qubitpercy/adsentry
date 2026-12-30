@@ -40,6 +40,14 @@ CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT
 );
+
+CREATE TABLE IF NOT EXISTS cosmetic_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    domain TEXT NOT NULL,          -- 站点域名，* 表示所有站点
+    selector TEXT NOT NULL,        -- CSS 选择器
+    created_at REAL NOT NULL,
+    UNIQUE(domain, selector)
+);
 """
 
 
@@ -112,6 +120,43 @@ def auto_block_threshold(conn: sqlite3.Connection, default: float = 0.95) -> flo
 def set_auto_block_threshold(conn: sqlite3.Connection, threshold: float) -> None:
     value = max(0.0, min(1.0, float(threshold)))
     set_setting(conn, AUTO_BLOCK_THRESHOLD_KEY, f"{value:.4f}")
+
+
+# ---------------------------------------------------------------- 页面元素移除规则
+
+def add_cosmetic_rule(
+    conn: sqlite3.Connection, domain: str, selector: str, now: Optional[float] = None
+) -> tuple:
+    """新增一条元素隐藏规则；返回 (rule_dict, 是否新增)。重复的 (domain, selector) 不重复写入。"""
+    now = time.time() if now is None else now
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO cosmetic_rules(domain, selector, created_at) VALUES(?, ?, ?)",
+        (domain, selector, now),
+    )
+    added = cur.rowcount > 0
+    conn.commit()
+    row = conn.execute(
+        "SELECT id, domain, selector, created_at FROM cosmetic_rules WHERE domain = ? AND selector = ?",
+        (domain, selector),
+    ).fetchone()
+    return dict(row), added
+
+
+def list_cosmetic_rules(conn: sqlite3.Connection) -> List[Dict]:
+    rows = conn.execute(
+        "SELECT id, domain, selector, created_at FROM cosmetic_rules ORDER BY id DESC"
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def delete_cosmetic_rule(conn: sqlite3.Connection, rid: int) -> bool:
+    cur = conn.execute("DELETE FROM cosmetic_rules WHERE id = ?", (int(rid),))
+    conn.commit()
+    return cur.rowcount > 0
+
+
+def count_cosmetic_rules(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("SELECT COUNT(*) FROM cosmetic_rules").fetchone()[0])
 
 
 # ---------------------------------------------------------------- query_log

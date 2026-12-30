@@ -9,6 +9,9 @@ API：
   POST /api/filter       {"enabled": true|false} 开关广告过滤（立即生效）
   POST /api/auto-block   {"enabled": true|false, "threshold": 0.95} 开关 AI 自动拦截（可选改阈值）
   POST /api/rules        {"url": "https://ad.example.com/path"} 手动添加拦截网址（提取域名，立即生效）
+  GET  /api/cosmetic     页面元素移除规则列表（浏览器扩展同步用）
+  POST /api/cosmetic     {"domain": "jable.tv", "selector": ".ad-banner"} 新增元素隐藏规则
+  POST /api/cosmetic/delete {"id": 1} 删除元素隐藏规则（DELETE /api/cosmetic?id=1 等价）
   POST /api/candidates   {"id": 1, "action": "block" | "dismiss"}
   POST /api/scan         立即用 AI 扫描一次日志
 """
@@ -30,6 +33,39 @@ from .ai.model import LogisticModel
 from .rules import append_user_rule, domain_from_url_input
 
 PAGE_PATH = Path(__file__).resolve().parent / "web" / "index.html"
+
+
+def normalize_cosmetic_domain(raw) -> str:
+    """元素规则的作用域名：* 表示所有站点；网址/裸域统一提取并去掉开头的 www.。"""
+    if not isinstance(raw, str):
+        return ""
+    text = raw.strip()
+    if text == "*":
+        return "*"
+    domain = domain_from_url_input(text)
+    if not domain:
+        return ""
+    if domain.startswith("www."):
+        domain = domain[4:]
+    return domain
+
+
+def validate_cosmetic_selector(raw) -> str:
+    """校验 CSS 选择器。返回清理后的选择器；非法时返回空字符串。
+
+    拒绝换行/控制字符和会破坏扩展注入 <style> 的字符（{ } ; <）。
+    合法选择器可包含空格、>、+、~、:、[attr="x"] 等。
+    """
+    if not isinstance(raw, str):
+        return ""
+    selector = raw.strip()
+    if not selector or len(selector) > 1000:
+        return ""
+    if selector.startswith("@"):
+        return ""
+    if any(ord(ch) < 32 or ch in "{};<" for ch in selector):
+        return ""
+    return selector
 
 
 def make_handler(ctx: Dict):
@@ -82,6 +118,7 @@ def make_handler(ctx: Dict):
                 filter_on = storage.filter_enabled(conn)
                 auto_block_on = storage.auto_block_enabled(conn)
                 auto_block_threshold = storage.auto_block_threshold(conn, config.DEFAULT_AUTO_BLOCK_THRESHOLD)
+                cosmetic_total = storage.count_cosmetic_rules(conn)
             finally:
                 conn.close()
             return {
@@ -92,6 +129,7 @@ def make_handler(ctx: Dict):
                 "filter_enabled": bool(filter_on),
                 "auto_block_enabled": bool(auto_block_on),
                 "auto_block_threshold": auto_block_threshold,
+                "cosmetic_rules_total": cosmetic_total,
                 "rules_total": ruleset.total_rules(),
                 "rules_by_source": dict(ruleset.counts),
                 "model": model_meta,
@@ -149,6 +187,14 @@ def make_handler(ctx: Dict):
                         conn.close()
                     return self._send_json({"candidates": rows})
 
+                if path == "/api/cosmetic":
+                    conn = self._conn()
+                    try:
+                        rows = storage.list_cosmetic_rules(conn)
+                    finally:
+                        conn.close()
+                    return self._send_json({"rules": rows, "count": len(rows)})
+
                 return self._send_json({"error": "not found"}, 404)
             except Exception as exc:  # noqa: BLE001
                 traceback.print_exc()
@@ -169,6 +215,10 @@ def make_handler(ctx: Dict):
                     return self._set_auto_block(body)
                 if parsed.path == "/api/rules":
                     return self._add_rule(body)
+                if parsed.path == "/api/cosmetic":
+                    return self._add_cosmetic(body)
+                if parsed.path == "/api/cosmetic/delete":
+                    return self._delete_cosmetic(body.get("id") if isinstance(body, dict) else None)
                 if parsed.path == "/api/candidates":
                     return self._decide(body)
                 if parsed.path == "/api/scan":
@@ -279,6 +329,63 @@ def make_handler(ctx: Dict):
                 "ok": True, "domain": domain, "added": True,
                 "message": f"已添加拦截规则：{domain}（立即生效）",
             })
+
+        def _add_cosmetic(self, body: Dict):
+            """新增页面元素移除规则：{domain, selector}，浏览器扩展轮询同步并注入 CSS 隐藏。"""
+            if not isinstance(body, dict):
+                body = {}
+            raw_domain = body.get("domain")
+            if not raw_domain:
+                raw_domain = body.get("url")
+            domain = normalize_cosmetic_domain(raw_domain)
+            if not domain:
+                return self._send_json({
+                    "error": "无法识别的站点域名（示例：jable.tv、https://jable.tv/xxx 或 *）"
+                }, 400)
+            selector = validate_cosmetic_selector(body.get("selector"))
+            if not selector:
+                return self._send_json({
+                    "error": "CSS 选择器为空或包含不支持的字符（不能含 { } ; < 或换行）"
+                }, 400)
+            conn = self._conn()
+            try:
+                rule, added = storage.add_cosmetic_rule(conn, domain, selector)
+            finally:
+                conn.close()
+            message = (
+                f"已添加元素移除规则：{domain}  {selector}"
+                if added else f"规则已存在：{domain}  {selector}"
+            )
+            return self._send_json({
+                "ok": True, "added": added, "rule": rule, "message": message,
+            })
+
+        def _delete_cosmetic(self, raw_id):
+            try:
+                rid = int(raw_id)
+            except (TypeError, ValueError):
+                return self._send_json({"error": "缺少规则 id"}, 400)
+            conn = self._conn()
+            try:
+                deleted = storage.delete_cosmetic_rule(conn, rid)
+            finally:
+                conn.close()
+            return self._send_json({
+                "ok": True, "deleted": deleted,
+                "message": "已删除元素移除规则" if deleted else "规则不存在或已删除",
+            })
+
+        # -- DELETE
+        def do_DELETE(self):  # noqa: N802
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+            try:
+                if parsed.path == "/api/cosmetic":
+                    return self._delete_cosmetic(qs.get("id", [""])[0])
+                return self._send_json({"error": "not found"}, 404)
+            except Exception as exc:  # noqa: BLE001
+                traceback.print_exc()
+                return self._send_json({"error": str(exc)}, 500)
 
         def _decide(self, body: Dict):
             try:

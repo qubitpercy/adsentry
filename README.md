@@ -92,15 +92,45 @@ AI 扫描除了列候选，还支持**自动拦截**：分数达到阈值的可�
 
 > 注意：AI 只看域名本身，阈值调低可能误伤正常域名；建议先用默认 0.95，观察一段时间再调整。
 
+## 1.8 移除元素模式（Chrome / Edge 扩展）
+
+DNS 层只能按域名拦，网页里同域名下的广告元素（比如弹窗、浮层、推荐卡片）需要浏览器端隐藏。
+`extension/` 是一个零依赖的 Manifest V3 扩展，配合 AdSentry 控制台使用：
+
+**安装（只需一次）**
+
+1. Chrome 打开 `chrome://extensions`（Edge 打开 `edge://extensions`），开启右上角「开发者模式」
+2. 点「加载已解压的扩展程序」，选择项目里的 `adsentry/extension` 目录
+3. 保持 AdSentry 服务运行（默认控制台 `http://127.0.0.1:8787`）
+
+**使用**
+
+- 在任意网页点击工具栏里的「AdSentry 元素移除」图标 → 点「进入元素移除模式」（或按快捷键 `Alt+Shift+X`，Mac 上为 `Option+Shift+X`）
+- 鼠标移到要移除的元素上：元素会高亮并显示生成的 CSS 选择器；点击即隐藏并自动保存规则
+- 页面底部提示「已移除元素并保存规则」，6 秒内可点「撤销」恢复
+- 勾选弹窗里的「隐藏同类元素（按 class 匹配）」后，点选一次会隐藏页面上所有同类元素
+- 规则按当前站点域名保存，对该域名及其子域生效；弹窗里可查看和删除当前站点的规则（标「待同步」的是 AdSentry 离线时暂存的本地规则）
+- 控制台新增「页面元素移除规则」面板：可手动添加 `域名 + CSS 选择器`（如 `jable.tv` + `.ad-banner`，域名填 `*` 表示所有站点）、删除规则，并实时看到总条数
+
+**同步与接口**
+
+- 规则存在 `adsentry.db` 的 `cosmetic_rules` 表；扩展通过 `GET /api/cosmetic` 拉取、`POST /api/cosmetic` 新增、`POST /api/cosmetic/delete`（或 `DELETE /api/cosmetic?id=`）删除
+- 页面加载时立即应用已缓存规则，扩展每分钟自动同步一次；控制台改动最多约 1 分钟同步到已打开的页面
+- AdSentry 未启动时点选元素：元素在当前页面仍会先隐藏，规则暂存在扩展本地（`chrome.storage.local`），连上 AdSentry 后自动补交
+- 选择器通过 `display: none !important` 隐藏元素（不直接删 DOM 节点，避免破坏页面脚本）；不生效的过期选择器会被安全忽略
+
+> 浏览器扩展只隐藏页面元素，不影响 DNS 拦截；两者互不依赖，可以同时使用。
+
 ## 2. 它做了什么
 
 | 模块 | 说明 |
 |---|---|
 | DNS 代理（`dnsserver.py`） | UDP 监听，解析问题区 → 检查过滤总开关 → 规则匹配 → 命中则返回 `0.0.0.0`(A)/`::`(AAAA)，否则原样转发上游并回传；上游全超时返回 SERVFAIL；开关关闭时跳过规则全部转发（日志 source 记「过滤关闭」） |
 | 规则引擎（`rules.py`） | 支持 `\|\|domain^`、`@@\|\|domain^` 例外、裸域名、`*.` 通配、hosts 格式；allow 优先于 block；后缀匹配（拦 `a.com` 同时拦 `x.a.com`） |
-| 请求日志（`storage.py`） | SQLite `query_log`：时间、域名、类型、动作、命中规则、规则来源、耗时；批量异步写入；`settings` 表存过滤开关与 AI 自动拦截开关/阈值 |
+| 请求日志（`storage.py`） | SQLite `query_log`：时间、域名、类型、动作、命中规则、规则来源、耗时；批量异步写入；`settings` 表存过滤开关与 AI 自动拦截开关/阈值；`cosmetic_rules` 表存页面元素移除规则 |
 | AI 漏网分析（`ai/`） | 对「被放行」的日志域名打分（字符 n-gram + 广告关键词 + 结构统计 → 逻辑回归），≥ 阈值即成为候选，并附中文理由 |
-| 本地控制台（`webui.py` + `web/index.html`） | 右上角「过滤开启 / 过滤关闭」开关、手动添加过滤网址输入框、今日拦截/拦截率/累计/规则数/AI 待复核卡片、24 小时柱状图、可筛选日志、候选卡片（加入拦截 / 忽略 / 立即扫描 / 自动拦截开关与阈值） |
+| 本地控制台（`webui.py` + `web/index.html`） | 右上角「过滤开启 / 过滤关闭」开关、手动添加过滤网址输入框、页面元素移除规则面板、今日拦截/拦截率/累计/规则数/AI 待复核卡片、24 小时柱状图、可筛选日志、候选卡片（加入拦截 / 忽略 / 立即扫描 / 自动拦截开关与阈值） |
+| 元素移除扩展（`extension/`，Chrome/Edge MV3） | 元素选取器：网页上一键进入移除模式，点击广告元素自动生成 CSS 选择器、隐藏元素并同步到 AdSentry；支持隐藏同类元素、撤销、离线暂存、按站点查看/删除规则 |
 | 可选 LLM 复诊（`ai/llm.py`） | `analyze --llm` 时把候选发给任意 OpenAI 兼容接口（如本地 Ollama）做二次判断；默认关闭，纯本机分析不出机器 |
 
 内置规则是原型级的小型精选列表（179 条，含 Google/程序化广告/移动 SDK/追踪分析/国内联盟等）。
@@ -262,7 +292,7 @@ adsentry/
 │   ├── config.py               # 路径与默认值（ADSENTRY_HOME 可覆盖）
 │   ├── rules.py                # 规则解析/匹配/RuleStore 热重载
 │   ├── dnsserver.py            # UDP DNS 代理（asyncio）+ 报文解析
-│   ├── storage.py              # SQLite：query_log / candidates / settings（过滤开关） / summary
+│   ├── storage.py              # SQLite：query_log / candidates / settings（过滤开关、AI 自动拦截） / cosmetic_rules / summary
 │   ├── webui.py                # 控制台 HTTP 服务与 API
 │   ├── web/index.html          # 单文件控制台页面（无外部依赖）
 │   ├── runtime.py              # 进程内共享状态
@@ -280,17 +310,22 @@ adsentry/
 │       ├── user_block.txt      # 用户拦截（block / 控制台手动添加 / 「加入拦截」写入）
 │       ├── user_allow.txt      # 用户放行（allow / 控制台「忽略」写入）
 │       └── imported/           # import 进来的规则列表
+├── extension/                  # Chrome/Edge MV3 元素移除扩展（元素选取器 + 规则同步）
+│   ├── manifest.json
+│   ├── background.js           # 同步 /api/cosmetic，离线暂存与补交
+│   ├── content.js              # 注入隐藏 CSS + 元素选取器
+│   ├── popup.html / popup.js   # 工具栏弹窗：进入移除模式、同类元素开关、站点规则列表
 ├── scripts/
 │   ├── set_dns.sh              # sudo：把当前网卡 DNS 指向 127.0.0.1
 │   └── unset_dns.sh            # sudo：恢复系统默认 DNS
-└── tests/test_core.py          # 33 个单测（规则/网址提取/微信专项/过滤开关/AI 自动拦截/手动加规则 API/DNS 报文/真实 UDP 服务/特征/模型/存储/端到端 AI 扫描）
+└── tests/test_core.py          # 35 个单测（规则/网址提取/微信专项/过滤开关/AI 自动拦截/手动加规则 API/元素移除规则 API/DNS 报文/真实 UDP 服务/特征/模型/存储/端到端 AI 扫描）
 ```
 
 ## 7. 测试
 
 ```bash
 cd adsentry
-python3 -m unittest discover -s tests -v     # 33 个用例，约 3s；使用临时目录，不碰 data/
+python3 -m unittest discover -s tests -v     # 35 个用例，约 4s；使用临时目录，不碰 data/
 ```
 
 ## 8. 与 Jinx 的差距 / 下一步路线
@@ -299,14 +334,15 @@ python3 -m unittest discover -s tests -v     # 33 个用例，约 3s；使用临
 |---|---|
 | 原生 App 外壳 | 用 SwiftUI 菜单栏 App + 内嵌本进程，或走 `NEDNSProxyProvider` / Network Extension（需要向 Apple 申请 `networkextension` 权限，和 Jinx 一样是特批） |
 | HTTPS URL 级过滤 | 需要本地证书 + MITM（对应 Jinx 的“深度拦截/证书”），本原型只在 DNS 层按域名过滤。这也是彻底去掉**公众号文中广告**（重写 `mp.weixin.qq.com/mp/getappmsgad` 响应）的前提 |
-| 页面元素级 AI | 浏览器扩展抓 DOM/截图，用多模态模型识别广告块并生成隐藏规则（DNS 层做不到） |
+| 页面元素级 AI | 已有元素移除扩展（手动点选隐蔽广告元素）；下一步可在扩展里抓 DOM/截图，用多模态模型识别广告块并自动生成隐藏规则 |
 | 规则源订阅 | 定时从 URL 拉取并更新 `imported/`，做去重与冲突检测 |
 | 数据层增强 | 加入请求来源 App/进程、页面维度统计；日志按天归档清理；导出/导入个人规则 |
 | 模型升级 | 更大语料（几十万条规则）、GBDT/小型神经网络、主动学习（把用户每次「拦截/忽略」当成标注反馈重训） |
 
 ## 9. 已知限制
 
-- 只能按**域名**拦，拦不了同域名下的路径（如 `www.youtube.com/ads`、公众号文中广告接口 `mp.weixin.qq.com/mp/getappmsgad`）——需要证书 MITM 或浏览器扩展。
+- DNS 层只能按**域名**拦，拦不了同域名下的路径（如 `www.youtube.com/ads`、公众号文中广告接口 `mp.weixin.qq.com/mp/getappmsgad`）——网页元素可用 `extension/` 扩展手动点选隐藏，路径级接口仍需证书 MITM 或更深的扩展改造。
+- 元素移除规则通过浏览器扩展生效，仅限 Chrome / Edge；页面脚本动态改写 DOM 导致选择器失效时可能不再命中，需要在控制台或弹窗里删除后重新点选。
 - 微信朋友圈广告只能让素材空白、点击失效，**广告位和“广告”标记还在**；公众号文中/底部广告的条目 DNS 层完全碰不到。
 - DNS 只做 UDP；未实现 TCP 53 / DoH / DoQ 服务端，未做 DNS 缓存（每次转发上游，原型够用）。
 - 内置规则只有 179 条，正式使用请先 `import` 一份大规则库（如 AdGuard DNS filter）。

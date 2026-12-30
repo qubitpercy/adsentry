@@ -58,11 +58,23 @@ h1 { margin:0; font-size:20px; letter-spacing:.2px; }
   box-shadow:0 2px 12px rgba(24,33,53,.04); min-width:0; }
 .manual-panel { margin-top:16px; }
 .manual-form { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
-#manual-input { flex:1; min-width:220px; border:1px solid var(--line); border-radius:10px; padding:8px 12px;
+.manual-form input { flex:1; min-width:200px; border:1px solid var(--line); border-radius:10px; padding:8px 12px;
   font-size:13px; outline:none; background:#fff; color:var(--ink); }
-#manual-input:focus { border-color:#c7d2fe; box-shadow:0 0 0 3px rgba(59,91,253,.1); }
+.manual-form input:focus { border-color:#c7d2fe; box-shadow:0 0 0 3px rgba(59,91,253,.1); }
+#cosmetic-domain { flex:0 1 240px; min-width:180px; }
+#cosmetic-selector { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12.5px; }
 .manual-form .primary { padding:8px 16px; font-size:13px; }
 .manual-tip { margin:8px 0 0; }
+.cosmetic-list { display:flex; flex-direction:column; gap:6px; margin-top:12px; max-height:240px; overflow:auto; }
+.cosmetic-item { display:flex; align-items:center; gap:10px; padding:7px 10px; border:1px solid var(--line);
+  border-radius:10px; background:#fbfcff; }
+.cosmetic-domain { flex:0 0 auto; font-family:ui-monospace, Menlo, monospace; font-size:12px; font-weight:600;
+  color:var(--brand); background:#eef2ff; border-radius:6px; padding:2px 8px; max-width:220px;
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.cosmetic-selector { flex:1; min-width:0; font-family:ui-monospace, Menlo, monospace; font-size:12px;
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#3f4a5f; }
+.cosmetic-item .btn { flex:0 0 auto; }
+code { background:#eef1f8; border-radius:4px; padding:1px 5px; font-size:11.5px; }
 .panel-head { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:10px; flex-wrap:wrap; }
 .panel-head h2 { margin:0; font-size:15px; }
 .legend { color:var(--muted); font-size:12px; display:flex; align-items:center; gap:6px; }
@@ -191,6 +203,20 @@ footer { display:flex; justify-content:space-between; color:var(--muted); font-s
       <button type="submit" id="btn-manual-add" class="primary">添加拦截</button>
     </form>
     <p class="tip manual-tip">自动提取域名并写入用户拦截规则（含子域），立即生效；网址里的路径和参数会被忽略。</p>
+  </section>
+
+  <section class="panel manual-panel">
+    <div class="panel-head">
+      <h2>页面元素移除规则</h2>
+      <span class="src" id="cosmetic-count"></span>
+    </div>
+    <form id="cosmetic-form" class="manual-form" autocomplete="off">
+      <input id="cosmetic-domain" type="text" placeholder="站点域名，如 jable.tv 或 *（所有站点）" />
+      <input id="cosmetic-selector" type="text" placeholder="CSS 选择器，如 .ad-banner 或 #popup-ad" />
+      <button type="submit" class="primary">添加规则</button>
+    </form>
+    <p class="tip manual-tip">配合 <code>extension/</code> 下的 Chrome/Edge 扩展使用：装好后点工具栏图标进入「元素移除模式」，在网页上点广告元素即可自动生成选择器、隐藏元素并同步到这里；规则对所有匹配站点生效，可在下方删除。</p>
+    <div id="cosmetic-list" class="cosmetic-list"></div>
   </section>
 
   <div class="grid">
@@ -397,17 +423,82 @@ footer { display:flex; justify-content:space-between; color:var(--muted); font-s
     }).join('');
   }
 
+  async function loadCosmetic() {
+    var data = await api('/api/cosmetic');
+    var rules = data.rules || [];
+    $('cosmetic-count').textContent = '共 ' + rules.length + ' 条';
+    var list = $('cosmetic-list');
+    if (!rules.length) {
+      list.innerHTML = '<div class="empty-box">还没有元素移除规则。安装 extension/ 下的浏览器扩展后，在网页上点选要移除的元素即可自动添加。</div>';
+      return;
+    }
+    list.innerHTML = rules.map(function (r) {
+      return '<div class="cosmetic-item">'
+        + '<span class="cosmetic-domain" title="' + esc(r.domain) + '">' + esc(r.domain) + '</span>'
+        + '<code class="cosmetic-selector" title="' + esc(r.selector) + '">' + esc(r.selector) + '</code>'
+        + '<button class="btn dismiss" data-cosmetic-delete="' + esc(r.id) + '">删除</button>'
+        + '</div>';
+    }).join('');
+  }
+
   async function refreshAll() {
     try {
       var res = await Promise.all([api('/api/status'), api('/api/summary')]);
       renderStatus(res[0]);
       renderSummary(res[1]);
-      await Promise.all([loadLogs(), loadCandidates()]);
+      await Promise.all([loadLogs(), loadCandidates(), loadCosmetic()]);
     } catch (err) {
       $('status-dot').className = 'dot off';
       $('status-text').textContent = '控制台接口异常：' + err.message;
     }
   }
+
+  $('cosmetic-form').addEventListener('submit', async function (e) {
+    e.preventDefault();
+    var domainInput = $('cosmetic-domain');
+    var selectorInput = $('cosmetic-selector');
+    var domain = domainInput.value.trim();
+    var selector = selectorInput.value.trim();
+    if (!domain || !selector) {
+      toast('请填写站点域名和 CSS 选择器', true);
+      (domain ? selectorInput : domainInput).focus();
+      return;
+    }
+    var btn = e.target.querySelector('button[type=submit]');
+    btn.disabled = true;
+    try {
+      var res = await api('/api/cosmetic', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({domain: domain, selector: selector})
+      });
+      toast(res.message || '已添加元素移除规则');
+      selectorInput.value = '';
+      await refreshAll();
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $('cosmetic-list').addEventListener('click', async function (e) {
+    var btn = e.target.closest('button[data-cosmetic-delete]');
+    if (!btn) return;
+    btn.disabled = true;
+    try {
+      var res = await api('/api/cosmetic/delete', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({id: Number(btn.dataset.cosmeticDelete)})
+      });
+      toast(res.message || '已删除元素移除规则');
+      await refreshAll();
+    } catch (err) {
+      toast(err.message, true);
+      btn.disabled = false;
+    }
+  });
 
   $('manual-form').addEventListener('submit', async function (e) {
     e.preventDefault();
