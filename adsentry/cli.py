@@ -22,8 +22,8 @@ from .dnsserver import QTYPE_CODES, DNSProxy, build_query, parse_response
 from .rules import (
     RuleStore,
     append_user_rule,
+    domain_from_url_input,
     load_rules_from_dir,
-    normalize_domain,
 )
 from .runtime import Runtime
 from .webui import start_ui
@@ -482,7 +482,11 @@ def cmd_candidates(args) -> None:
 
 def _add_rule_cmd(domain: str, allow: bool) -> None:
     _ensure_home()
-    domain = normalize_domain(domain)
+    raw = domain
+    domain = domain_from_url_input(domain)
+    if not domain:
+        print(f"[✗] 无法识别的网址或域名：{raw}（示例：https://ad.example.com/banner 或 ad.example.com）")
+        sys.exit(1)
     path = append_user_rule(config.rules_dir(), domain, allow=allow)
     rs = load_rules_from_dir(config.rules_dir())
     m = rs.match(domain)
@@ -593,11 +597,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=30)
     p.set_defaults(func=cmd_candidates)
 
-    p = sub.add_parser("block", help="加入用户拦截规则")
+    p = sub.add_parser("block", help="加入用户拦截规则（网址或域名）")
     p.add_argument("domain")
     p.set_defaults(func=cmd_block)
 
-    p = sub.add_parser("allow", help="加入用户放行规则")
+    p = sub.add_parser("allow", help="加入用户放行规则（网址或域名）")
     p.add_argument("domain")
     p.set_defaults(func=cmd_allow)
 

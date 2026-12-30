@@ -20,6 +20,7 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 DOMAIN_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?)+$"
@@ -34,6 +35,53 @@ _SKIP_HOSTS = {
 
 def normalize_domain(s: str) -> str:
     return s.strip().lower().rstrip(".")
+
+
+def domain_from_url_input(text: str) -> Optional[str]:
+    """从用户输入里提取规范化域名，支持完整网址、域名、||domain^、*.domain。
+
+    例：https://ad.example.com:8443/banner?x=1 → ad.example.com
+    无法识别时返回 None。
+    """
+    if not isinstance(text, str):
+        return None
+    s = text.strip()
+    if not s:
+        return None
+    # AdBlock 域名规则写法
+    if s.startswith("||"):
+        s = s[2:].split("^", 1)[0].split("$", 1)[0].strip()
+    elif s.startswith("@@||"):
+        s = s[4:].split("^", 1)[0].split("$", 1)[0].strip()
+    if not s:
+        return None
+    if s.startswith("//"):
+        s = "http:" + s
+    if "://" not in s:
+        # 容忍 example.com/path?x#y、*.example.com、example.com:8080/path
+        s = s.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].strip()
+        if s.startswith("*."):
+            s = s[2:]
+        if not s:
+            return None
+        s = "http://" + s
+    try:
+        host = urlparse(s).hostname
+    except ValueError:
+        return None
+    if not host:
+        return None
+    host = host.strip().strip(".")
+    if host.startswith("*."):
+        host = host[2:]
+    try:
+        host = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return None
+    host = normalize_domain(host)
+    if len(host) > 253 or not DOMAIN_RE.match(host):
+        return None
+    return host
 
 
 @dataclass

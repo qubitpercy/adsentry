@@ -7,6 +7,7 @@ API：
   GET  /api/logs         最近日志（?limit=&action=&q=）
   GET  /api/candidates   AI 候选（?status=pending|blocked|dismissed|all）
   POST /api/filter       {"enabled": true|false} 开关广告过滤（立即生效）
+  POST /api/rules        {"url": "https://ad.example.com/path"} 手动添加拦截网址（提取域名，立即生效）
   POST /api/candidates   {"id": 1, "action": "block" | "dismiss"}
   POST /api/scan         立即用 AI 扫描一次日志
 """
@@ -25,7 +26,7 @@ from urllib.parse import parse_qs, urlparse
 from . import config, storage
 from .ai import analyzer
 from .ai.model import LogisticModel
-from .rules import append_user_rule
+from .rules import append_user_rule, domain_from_url_input
 
 PAGE_PATH = Path(__file__).resolve().parent / "web" / "index.html"
 
@@ -159,6 +160,8 @@ def make_handler(ctx: Dict):
             try:
                 if parsed.path == "/api/filter":
                     return self._set_filter(body)
+                if parsed.path == "/api/rules":
+                    return self._add_rule(body)
                 if parsed.path == "/api/candidates":
                     return self._decide(body)
                 if parsed.path == "/api/scan":
@@ -186,6 +189,51 @@ def make_handler(ctx: Dict):
                 "filter_enabled": enabled,
                 "message": "广告过滤已开启：命中规则的域名恢复拦截" if enabled
                            else "广告过滤已关闭：所有域名直接转发上游，不再拦截",
+            })
+
+        def _add_rule(self, body: Dict):
+            """手动添加拦截网址：兼容完整 URL / 裸域名 / ||domain^，写 user_block.txt 并热加载。"""
+            if not isinstance(body, dict):
+                body = {}
+            raw = body.get("url")
+            if not isinstance(raw, str) or not raw.strip():
+                raw = body.get("domain")
+            if not isinstance(raw, str) or not raw.strip():
+                return self._send_json({"error": "请输入要过滤的网址或域名"}, 400)
+            if len(raw) > 2048:
+                return self._send_json({"error": "输入太长，请输入单个网址或域名"}, 400)
+            domain = domain_from_url_input(raw)
+            if not domain:
+                return self._send_json({
+                    "error": "无法识别的网址或域名（示例：https://ad.example.com/banner 或 ad.example.com）"
+                }, 400)
+
+            store = ctx["rule_store"]
+            before = store.rules.match(domain)
+            if before.action == "allow":
+                src = f"，来源 {before.source}" if before.source else ""
+                return self._send_json({
+                    "error": f"该域名在放行规则中（{before.rule}{src}），放行优先于拦截，请先移除放行规则"
+                }, 409)
+            if before.action == "block":
+                return self._send_json({
+                    "ok": True, "domain": domain, "added": False,
+                    "message": f"该域名已在拦截规则中：{domain}（{before.source or '已有规则'}）",
+                })
+
+            append_user_rule(config.rules_dir(), domain, allow=False)
+            ruleset = store.reload()
+            # 同一域名（或其子域）的待复核候选一并结案
+            conn = self._conn()
+            try:
+                for row in conn.execute("SELECT id, hostname FROM candidates WHERE status='pending'").fetchall():
+                    if ruleset.match(row["hostname"]).action == "block":
+                        storage.set_candidate_status(conn, row["id"], "blocked")
+            finally:
+                conn.close()
+            return self._send_json({
+                "ok": True, "domain": domain, "added": True,
+                "message": f"已添加拦截规则：{domain}（立即生效）",
             })
 
         def _decide(self, body: Dict):

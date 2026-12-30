@@ -56,6 +56,13 @@ h1 { margin:0; font-size:20px; letter-spacing:.2px; }
 
 .panel { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:16px 18px;
   box-shadow:0 2px 12px rgba(24,33,53,.04); min-width:0; }
+.manual-panel { margin-top:16px; }
+.manual-form { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+#manual-input { flex:1; min-width:220px; border:1px solid var(--line); border-radius:10px; padding:8px 12px;
+  font-size:13px; outline:none; background:#fff; color:var(--ink); }
+#manual-input:focus { border-color:#c7d2fe; box-shadow:0 0 0 3px rgba(59,91,253,.1); }
+.manual-form .primary { padding:8px 16px; font-size:13px; }
+.manual-tip { margin:8px 0 0; }
 .panel-head { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:10px; flex-wrap:wrap; }
 .panel-head h2 { margin:0; font-size:15px; }
 .legend { color:var(--muted); font-size:12px; display:flex; align-items:center; gap:6px; }
@@ -170,6 +177,18 @@ footer { display:flex; justify-content:space-between; color:var(--muted); font-s
     <div class="chart-axis" id="chart-axis"></div>
   </section>
 
+  <section class="panel manual-panel">
+    <div class="panel-head">
+      <h2>手动添加过滤网址</h2>
+      <span class="src" id="manual-count"></span>
+    </div>
+    <form id="manual-form" class="manual-form" autocomplete="off">
+      <input id="manual-input" type="text" placeholder="粘贴网址或输入域名，例如 https://ad.example.com/banner 或 ad.example.com" />
+      <button type="submit" id="btn-manual-add" class="primary">添加拦截</button>
+    </form>
+    <p class="tip manual-tip">自动提取域名并写入用户拦截规则（含子域），立即生效；网址里的路径和参数会被忽略。</p>
+  </section>
+
   <div class="grid">
     <section class="panel logs">
       <div class="panel-head">
@@ -267,6 +286,7 @@ footer { display:flex; justify-content:space-between; color:var(--muted); font-s
     $('s-rules').textContent = st.rules_total;
     var src = st.rules_by_source || {};
     $('s-rules-hint').textContent = Object.keys(src).map(function (k) { return k + ' ' + src[k]; }).join(' · ') || '暂无规则';
+    $('manual-count').textContent = '当前用户拦截 ' + (src['用户拦截'] || 0) + ' 条';
     var scanSrc = st.last_scan_source === 'auto' ? '自动' : (st.last_scan_source === 'manual' ? '手动' : '');
     var scanEvery = st.scan_interval > 0 ? ('（每 ' + Math.round(st.scan_interval / 60) + ' 分钟自动扫描）') : '';
     $('s-scan').textContent = st.last_scan
@@ -376,6 +396,33 @@ footer { display:flex; justify-content:space-between; color:var(--muted); font-s
       $('status-text').textContent = '控制台接口异常：' + err.message;
     }
   }
+
+  $('manual-form').addEventListener('submit', async function (e) {
+    e.preventDefault();
+    var input = $('manual-input');
+    var raw = input.value.trim();
+    if (!raw) {
+      toast('请输入要过滤的网址或域名', true);
+      input.focus();
+      return;
+    }
+    var btn = $('btn-manual-add');
+    btn.disabled = true;
+    try {
+      var res = await api('/api/rules', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({url: raw})
+      });
+      toast(res.message || ('已添加拦截规则：' + res.domain));
+      input.value = '';
+      await refreshAll();
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
 
   $('filter-toggle').addEventListener('change', async function (e) {
     var want = e.target.checked;

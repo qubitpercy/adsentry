@@ -69,6 +69,17 @@ cd adsentry
 自检统计链路是否正常：`./adsentry.sh query wxa.wxs.qq.com` → 应显示「已拦截」且控制台「今日拦截」+1
 （实测：发 1 条被拦 + 1 条放行后，`/api/summary` 立即变为 `today_total: 2, today_blocked: 1`，小时桶落在当前小时）。
 
+## 1.6 手动添加过滤网址（控制台）
+
+控制台柱状图下方新增「手动添加过滤网址」输入框：粘贴完整网址或输入域名，点「添加拦截」或按回车即可。
+
+- 支持写法：`https://ad.example.com/banner?x=1`、`ad.example.com`、`ad.manual.example.com/path`、`*.tracker.example.net`、`||ads.example.com^`
+- 自动提取域名并做小写/IDN 规范化，**路径和参数会被忽略**（DNS 层只能按域名拦）；写入 `data/rules/user_block.txt` 后热加载，正在运行的 DNS 服务**立即生效**（规则对自身及子域生效）
+- 面板右上角显示「当前用户拦截 N 条」；重复添加已拦截的域名不会重复写规则
+- 如果域名已经在放行规则中（`user_allow.txt` / 导入的 `@@` 例外）会提示冲突：放行优先于拦截，需要先移除放行规则
+- API：`POST /api/rules`，请求体 `{"url": "https://ad.example.com/banner"}`，返回 `{ok, domain, added, message}`
+- CLI 同样支持网址：`./adsentry.sh block https://ad.example.com/banner`、`./adsentry.sh allow https://ok.example.com/path`
+
 ## 2. 它做了什么
 
 | 模块 | 说明 |
@@ -77,7 +88,7 @@ cd adsentry
 | 规则引擎（`rules.py`） | 支持 `\|\|domain^`、`@@\|\|domain^` 例外、裸域名、`*.` 通配、hosts 格式；allow 优先于 block；后缀匹配（拦 `a.com` 同时拦 `x.a.com`） |
 | 请求日志（`storage.py`） | SQLite `query_log`：时间、域名、类型、动作、命中规则、规则来源、耗时；批量异步写入；`settings` 表存过滤开关 |
 | AI 漏网分析（`ai/`） | 对「被放行」的日志域名打分（字符 n-gram + 广告关键词 + 结构统计 → 逻辑回归），≥ 阈值即成为候选，并附中文理由 |
-| 本地控制台（`webui.py` + `web/index.html`） | 右上角「过滤开启 / 过滤关闭」开关、今日拦截/拦截率/累计/规则数/AI 待复核卡片、24 小时柱状图、可筛选日志、候选卡片（加入拦截 / 忽略 / 立即扫描） |
+| 本地控制台（`webui.py` + `web/index.html`） | 右上角「过滤开启 / 过滤关闭」开关、手动添加过滤网址输入框、今日拦截/拦截率/累计/规则数/AI 待复核卡片、24 小时柱状图、可筛选日志、候选卡片（加入拦截 / 忽略 / 立即扫描） |
 | 可选 LLM 复诊（`ai/llm.py`） | `analyze --llm` 时把候选发给任意 OpenAI 兼容接口（如本地 Ollama）做二次判断；默认关闭，纯本机分析不出机器 |
 
 内置规则是原型级的小型精选列表（179 条，含 Google/程序化广告/移动 SDK/追踪分析/国内联盟等）。
@@ -170,8 +181,8 @@ sudo scripts/unset_dns.sh
 ./adsentry.sh train [--epochs 15]            # 用当前规则库重训 AI 模型
 ./adsentry.sh analyze [--hours 24] [--threshold 0.55] [--top 25] [--llm] [--apply] [--json]
 ./adsentry.sh candidates [--status pending|blocked|dismissed|all]
-./adsentry.sh block <域名>                   # 写入 user_block.txt
-./adsentry.sh allow <域名>                   # 写入 user_allow.txt（放行优先）
+./adsentry.sh block <网址或域名>              # 提取域名并写入 user_block.txt
+./adsentry.sh allow <网址或域名>              # 提取域名并写入 user_allow.txt（放行优先）
 ./adsentry.sh import <规则文件> [--name x]   # 导入 hosts / AdBlock 格式列表到 rules/imported/x.txt
 ```
 
@@ -253,20 +264,20 @@ adsentry/
 │       ├── builtin.txt         # 内置规则（179 条）
 │       ├── wechat.txt          # 微信广告专项规则（8 条，朋友圈/公众号/小程序）
 │       ├── top_domains.txt     # 常见正常站点（负样本/跳过名单，含微信内容域名）
-│       ├── user_block.txt      # 用户拦截（block / 控制台「加入拦截」写入）
+│       ├── user_block.txt      # 用户拦截（block / 控制台手动添加 / 「加入拦截」写入）
 │       ├── user_allow.txt      # 用户放行（allow / 控制台「忽略」写入）
 │       └── imported/           # import 进来的规则列表
 ├── scripts/
 │   ├── set_dns.sh              # sudo：把当前网卡 DNS 指向 127.0.0.1
 │   └── unset_dns.sh            # sudo：恢复系统默认 DNS
-└── tests/test_core.py          # 24 个单测（规则/微信专项/过滤开关/DNS 报文/真实 UDP 服务/特征/模型/存储/端到端 AI 扫描/控制台 API）
+└── tests/test_core.py          # 28 个单测（规则/网址提取/微信专项/过滤开关/手动加规则 API/DNS 报文/真实 UDP 服务/特征/模型/存储/端到端 AI 扫描）
 ```
 
 ## 7. 测试
 
 ```bash
 cd adsentry
-python3 -m unittest discover -s tests -v     # 24 个用例，约 1.5s；使用临时目录，不碰 data/
+python3 -m unittest discover -s tests -v     # 28 个用例，约 3s；使用临时目录，不碰 data/
 ```
 
 ## 8. 与 Jinx 的差距 / 下一步路线

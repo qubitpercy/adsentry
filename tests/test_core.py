@@ -24,6 +24,7 @@ from adsentry.rules import (  # noqa: E402
     RuleSet,
     RuleStore,
     append_user_rule,
+    domain_from_url_input,
     load_rules_from_dir,
     parse_filter_line,
 )
@@ -76,6 +77,22 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(rs.match("a.tracker.net").action, "block")
         self.assertEqual(rs.match("a.b.tracker.net").action, "block")
         self.assertEqual(rs.match("tracker.net").action, "none")
+
+    def test_domain_from_url_input(self):
+        cases = {
+            "https://ad.example.com/banner?x=1#frag": "ad.example.com",
+            "http://user:pw@Ad.Example.COM:8080/path": "ad.example.com",
+            "ad.example.com": "ad.example.com",
+            "ads.example.com/path?x=1": "ads.example.com",
+            "*.tracker.example.net": "tracker.example.net",
+            "||ads.example.com^": "ads.example.com",
+            "https://例子.测试/路径": "xn--fsqu00a.xn--0zwm56d",
+        }
+        for raw, want in cases.items():
+            self.assertEqual(domain_from_url_input(raw), want, raw)
+        for bad in ("", "   ", "not a domain", "http://", "http://localhost",
+                    "http://-bad.com", "http://a..com"):
+            self.assertIsNone(domain_from_url_input(bad), bad)
 
     def test_load_dir_and_user_rule(self):
         rs = load_rules_from_dir(config.rules_dir())
@@ -206,6 +223,135 @@ class WebFilterApiTests(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+
+class WebManualRuleApiTests(unittest.TestCase):
+    """控制台 API：POST /api/rules 手动添加过滤网址，提取域名、写 user_block.txt 并热加载。"""
+
+    def setUp(self):
+        import threading
+        import urllib.error
+        import urllib.request
+        from adsentry.webui import start_ui
+
+        self.tmp_home = Path(tempfile.mkdtemp(prefix="adsentry-manual-"))
+        shutil.copytree(ROOT / "data" / "rules", self.tmp_home / "rules")
+        # 用干净的模板，避免受真实用户规则影响
+        (self.tmp_home / "rules" / "user_block.txt").write_text("# 用户拦截规则\n", encoding="utf-8")
+        (self.tmp_home / "rules" / "user_allow.txt").write_text("# 用户放行规则\n", encoding="utf-8")
+        self.old_home = os.environ.get("ADSENTRY_HOME")
+        os.environ["ADSENTRY_HOME"] = str(self.tmp_home)
+        self.addCleanup(self._restore_home)
+
+        conn = storage.open_db(config.db_path())
+        storage.init_db(conn)
+        conn.close()
+        self.ctx = {
+            "db_path": config.db_path(),
+            "rule_store": RuleStore(config.rules_dir()),
+            "runtime": Runtime(),
+            "model_path": self.tmp_home / "no-such-model.json",
+            "threshold": 0.55,
+            "scan_hours": 24,
+            "scan_lock": threading.Lock(),
+        }
+        self.httpd = start_ui("127.0.0.1", 0, self.ctx)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.addCleanup(self._stop_ui)
+
+    def _restore_home(self):
+        if self.old_home is None:
+            os.environ.pop("ADSENTRY_HOME", None)
+        else:
+            os.environ["ADSENTRY_HOME"] = self.old_home
+        shutil.rmtree(self.tmp_home, ignore_errors=True)
+
+    def _stop_ui(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def _post(self, path, payload):
+        import json
+        import urllib.error
+        import urllib.request
+
+        req = urllib.request.Request(
+            self.base + path,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status, json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, json.loads(e.read().decode("utf-8"))
+            finally:
+                e.close()
+
+    def _status(self):
+        import json
+        import urllib.request
+
+        with urllib.request.urlopen(self.base + "/api/status") as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    def test_add_url_extracts_domain_and_reloads(self):
+        status, res = self._post("/api/rules", {
+            "url": "https://Ad.Manual-Test.Example.com:8443/banner/42?utm=1",
+        })
+        self.assertEqual(status, 200, res)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["added"])
+        self.assertEqual(res["domain"], "ad.manual-test.example.com")
+
+        rs = self.ctx["rule_store"].rules
+        m = rs.match("ad.manual-test.example.com")
+        self.assertEqual(m.action, "block")
+        self.assertEqual(m.source, "用户拦截")
+        self.assertEqual(rs.match("x.ad.manual-test.example.com").action, "block")
+        block_file = (config.rules_dir() / "user_block.txt").read_text(encoding="utf-8")
+        self.assertIn("||ad.manual-test.example.com^", block_file)
+        self.assertEqual(self._status()["rules_by_source"].get("用户拦截"), 1)
+
+        # 重复添加同一域名（即使换了完整 URL）：不重复写规则
+        status2, res2 = self._post("/api/rules", {"url": "https://ad.manual-test.example.com/other?x=2"})
+        self.assertEqual(status2, 200, res2)
+        self.assertFalse(res2["added"])
+        self.assertEqual(self._status()["rules_by_source"].get("用户拦截"), 1)
+
+        # 重新打开一个 RuleStore 也能读到（已落盘）
+        self.assertEqual(load_rules_from_dir(config.rules_dir()).match("ad.manual-test.example.com").action, "block")
+
+    def test_reject_invalid_and_allow_conflict(self):
+        status, res = self._post("/api/rules", {"url": ""})
+        self.assertEqual(status, 400)
+        self.assertIn("error", res)
+
+        status, res = self._post("/api/rules", {"url": "not a domain"})
+        self.assertEqual(status, 400)
+        self.assertIn("error", res)
+
+        append_user_rule(config.rules_dir(), "allowed.manual.example.com", allow=True)
+        self.ctx["rule_store"].reload()
+        status, res = self._post("/api/rules", {"url": "https://allowed.manual.example.com/x"})
+        self.assertEqual(status, 409)
+        self.assertIn("放行", res["error"])
+        # 放行优先，冲突时不能偷偷写入拦截文件
+        block_file = (config.rules_dir() / "user_block.txt").read_text(encoding="utf-8")
+        self.assertNotIn("allowed.manual.example.com", block_file)
+
+    def test_wildcard_and_bare_domain_inputs(self):
+        status, res = self._post("/api/rules", {"url": "*.track.manual.example.net"})
+        self.assertEqual(status, 200, res)
+        self.assertEqual(res["domain"], "track.manual.example.net")
+        self.assertEqual(self.ctx["rule_store"].rules.match("a.track.manual.example.net").action, "block")
+
+        status, res = self._post("/api/rules", {"url": "bare.manual.example.org"})
+        self.assertEqual(status, 200, res)
+        self.assertEqual(res["domain"], "bare.manual.example.org")
+        self.assertEqual(self.ctx["rule_store"].rules.match("bare.manual.example.org").action, "block")
 
 
 class DnsTests(unittest.TestCase):
