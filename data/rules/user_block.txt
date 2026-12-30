@@ -1,3 +1,4 @@
 # 用户拦截规则（每行一个域名，支持 ||domain^ 语法）
 # 由 `adsentry block <域名>` 或控制台「加入拦截」自动追加
 ||go.greentrafsa.com^
+||greentrafsa.com^
